@@ -1,8 +1,8 @@
 """
 Joshua's models (PBI-07 / PBI-08): the team baseline + a gradient-boosting model.
 
-    v1_logreg  Logistic Regression, class_weight="balanced"  - simple, interpretable baseline
-    v2_hgb     HistGradientBoosting, class-weighted           - non-linear, captures interactions
+    logreg_v1  Logistic Regression, class_weight="balanced"  - simple, interpretable baseline
+    hgb_v2    HistGradientBoosting, class-weighted           - non-linear, captures interactions
 
 Interface shared by the whole team (so PBI-20 can retrain everyone's models):
 
