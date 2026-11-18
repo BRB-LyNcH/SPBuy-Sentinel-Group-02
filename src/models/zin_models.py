@@ -84,10 +84,12 @@ def _clf_params(model: Pipeline) -> dict:
     return params
 
 
-def train_and_log(table: pd.DataFrame, batch_tag: str = "base") -> dict[str, dict]:
+def train_and_log(table: pd.DataFrame, batch_tag: str = "base", return_models: bool = False):
     """Train both versions on one modelling table; log to MLflow if MLFLOW_TRACKING_URI is set.
 
     Returns {version: metrics}. The ETL pipeline (PBI-20) calls this to retrain on old + new data.
+    With return_models=True it returns ({version: metrics}, {version: fitted pipeline}) so a
+    notebook can draw charts from the same models without training them twice.
     """
     X_tr, X_va, X_te, y_tr, y_va, y_te = split_table(table)
 
@@ -99,7 +101,8 @@ def train_and_log(table: pd.DataFrame, batch_tag: str = "base") -> dict[str, dic
         mlflow.set_experiment(os.getenv("MLFLOW_EXPERIMENT", EXPERIMENT))
 
     results: dict[str, dict] = {}
-    for version, model in build_models().items():
+    models = build_models()
+    for version, model in models.items():
         start = time.time()
         model.fit(X_tr, y_tr)
         threshold = best_f1_threshold(y_va, model.predict_proba(X_va)[:, 1])
@@ -120,6 +123,8 @@ def train_and_log(table: pd.DataFrame, batch_tag: str = "base") -> dict[str, dic
                 # reject this pipeline with the default "skops" format
                 mlflow.sklearn.log_model(model, artifact_path="model", serialization_format="cloudpickle",
                                          input_example=X_te.head(5))
+    if return_models:
+        return results, models
     return results
 
 
