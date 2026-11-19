@@ -24,6 +24,7 @@ Version 2  "v2_extra_trees"
 Run from the repo root:
     python -m src.models.zin_models                    # base data in data/raw
     python -m src.models.zin_models --batch-tag etl_01  # label runs after an ETL batch
+    python -m src.models.zin_models --best-only         # only BEST_VERSION (ETL time budget)
 
 Configuration (never hard-coded):
     MLFLOW_TRACKING_URI   team MLflow server; if unset, metrics are printed but not logged
@@ -57,6 +58,23 @@ DIAGNOSIS = {
 }
 
 
+# Version the ETL retrains when the 3-minute budget is tight (best test PR-AUC / F1, and faster).
+BEST_VERSION = "v2_extra_trees"
+
+
+def _load_env() -> None:
+    """Read MLFLOW_TRACKING_URI etc. from the repo's .env file (if python-dotenv is installed).
+
+    Called inside train_and_log so the script, the notebook and the ETL all pick up .env.
+    load_dotenv() never overwrites variables that are already set in the environment.
+    """
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+
+
 def build_models() -> dict[str, Pipeline]:
     """Zin's two model versions (tree models -> no scaling needed)."""
     return {
@@ -84,15 +102,19 @@ def _clf_params(model: Pipeline) -> dict:
     return params
 
 
-def train_and_log(table: pd.DataFrame, batch_tag: str = "base", return_models: bool = False):
-    """Train both versions on one modelling table; log to MLflow if MLFLOW_TRACKING_URI is set.
+def train_and_log(table: pd.DataFrame, batch_tag: str = "base", return_models: bool = False,
+                  versions: list[str] | None = None):
+    """Train Zin's versions on one modelling table; log to MLflow if MLFLOW_TRACKING_URI is set.
 
     Returns {version: metrics}. The ETL pipeline (PBI-20) calls this to retrain on old + new data.
+    versions limits which versions to train (default: all), e.g. versions=[BEST_VERSION] in the
+    ETL to stay inside the 3-minute demo limit.
     With return_models=True it returns ({version: metrics}, {version: fitted pipeline}) so a
     notebook can draw charts from the same models without training them twice.
     """
     X_tr, X_va, X_te, y_tr, y_va, y_te = split_table(table)
 
+    _load_env()
     use_mlflow = bool(os.getenv("MLFLOW_TRACKING_URI"))
     if use_mlflow:
         import mlflow
@@ -101,7 +123,8 @@ def train_and_log(table: pd.DataFrame, batch_tag: str = "base", return_models: b
         mlflow.set_experiment(os.getenv("MLFLOW_EXPERIMENT", EXPERIMENT))
 
     results: dict[str, dict] = {}
-    models = build_models()
+    models = {name: model for name, model in build_models().items()
+              if versions is None or name in versions}
     for version, model in models.items():
         start = time.time()
         model.fit(X_tr, y_tr)
@@ -133,17 +156,14 @@ def main() -> None:
     parser.add_argument("--data-dir", default=os.getenv("DATA_DIR", "data/raw"))
     parser.add_argument("--suffix", default="base", help="e.g. base -> customers_base.csv")
     parser.add_argument("--batch-tag", default="base", help="label for MLflow run names")
+    parser.add_argument("--best-only", action="store_true", help=f"train only {BEST_VERSION}")
     args = parser.parse_args()
 
-    try:  # optional: read MLFLOW_TRACKING_URI etc. from a local .env file
-        from dotenv import load_dotenv
-        load_dotenv()
-    except ImportError:
-        pass
-
+    _load_env()
     table = build_model_table(*clean_all(*load_raw(args.data_dir, suffix=args.suffix)))
     print(f"Modelling table: {len(table):,} rows")
-    results = train_and_log(table, batch_tag=args.batch_tag)
+    results = train_and_log(table, batch_tag=args.batch_tag,
+                            versions=[BEST_VERSION] if args.best_only else None)
     print(pd.DataFrame(results).T.round(4).to_string())
 
 
