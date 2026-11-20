@@ -19,20 +19,22 @@ Config comes from environment variables (loaded from .env via python-dotenv), ne
 
 Run standalone from the repo root:
     python -m src.models.joshua_models
+    python -m src.models.joshua_models --infer --run-id <RUN_ID>
+    python -m src.models.joshua_models --infer --champion
 """
 
 from __future__ import annotations
 
 import logging
 import os
-import tempfile
 import time
 
-import joblib
 import mlflow
+import mlflow.sklearn
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
+from mlflow.tracking import MlflowClient
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.impute import SimpleImputer
@@ -48,6 +50,7 @@ log = logging.getLogger(__name__)
 
 OWNER = "joshua"
 EXPERIMENT = "spbuy-fraud-detection"
+REGISTERED_MODEL_NAME = "spbuy-fraud-detector"
 
 # Derived columns used only by v3. Computed from shared FEATURES columns so this module
 # does not alter src/features.py (which is shared across the team).
@@ -184,34 +187,32 @@ def train_and_log(table: pd.DataFrame, batch_tag: str = "base", versions: list[s
                 })
                 mlflow.log_metrics(metrics)
 
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    compressed_path = os.path.join(tmpdir, "model.joblib")
-                    joblib.dump(model, compressed_path, compress=("lzma", 3))
-                    size_mb = os.path.getsize(compressed_path) / (1024 * 1024)
-                    log.info("Compressed artifact size for %s: %.2f MB", name, size_mb)
-                    mlflow.log_artifact(compressed_path, artifact_path="model")
+                # Log as an MLflow sklearn model (creates MLmodel metadata required for Model Registry)
+                mlflow.sklearn.log_model(
+                    model,
+                    artifact_path="model",
+                    serialization_format="cloudpickle",
+                )
     return results
 
 
 def load_logged_model(run_id: str, tracking_uri: str | None = None):
-    """Download and load a compressed model.joblib artifact from an MLflow run."""
+    """Load an MLflow-logged sklearn pipeline from a specific run_id."""
+    if not run_id:
+        raise ValueError("`run_id` is required (do not hard-code run IDs).")
+
     if tracking_uri:
         uri = tracking_uri.split("#")[0].rstrip("/")
         mlflow.set_tracking_uri(uri)
     elif not _setup_mlflow():
         raise RuntimeError("MLFLOW_TRACKING_URI / MFLOW is not configured.")
 
-    local_path = mlflow.artifacts.download_artifacts(
-        run_id=run_id,
-        artifact_path="model/model.joblib",
-        tracking_uri=mlflow.get_tracking_uri(),
-    )
-    return joblib.load(local_path)
+    return mlflow.sklearn.load_model(f"runs:/{run_id}/model")
 
 
 def predict_with_run(
     table_or_features: pd.DataFrame,
-    run_id: str = "2036ccb5bc50494691ba679b24c28f6a",
+    run_id: str,
     threshold: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Load a logged model by run_id and return (fraud_probabilities, binary_predictions)."""
@@ -226,17 +227,54 @@ def predict_with_run(
     return probs, preds
 
 
+def predict_with_champion(
+    table_or_features: pd.DataFrame,
+    model_name: str = REGISTERED_MODEL_NAME,
+    alias: str = "champion",
+    threshold: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Load the registered champion model (`models:/<model_name>@<alias>`) and return (probs, preds)."""
+    if not _setup_mlflow():
+        raise RuntimeError("MLFLOW_TRACKING_URI / MFLOW is not configured.")
+
+    model_uri = f"models:/{model_name}@{alias}"
+    model = mlflow.sklearn.load_model(model_uri)
+
+    if threshold is None:
+        client = MlflowClient()
+        mv = client.get_model_version_by_alias(model_name, alias)
+        run = mlflow.get_run(mv.run_id)
+        threshold = run.data.metrics.get("threshold", 0.5)
+
+    X = table_or_features[FEATURES] if set(FEATURES).issubset(table_or_features.columns) else table_or_features
+    probs = model.predict_proba(X)[:, 1]
+    preds = (probs >= threshold).astype(int)
+    return probs, preds
+
+
 if __name__ == "__main__":
-    import sys
+    import argparse
     from src.cleaning import clean_all, load_raw
     from src.features import build_model_table
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    parser = argparse.ArgumentParser(description="Train or run inference with Joshua's fraud models.")
+    parser.add_argument("--infer", action="store_true", help="Run inference instead of training.")
+    parser.add_argument("--run-id", type=str, default=None, help="MLflow run_id for --infer.")
+    parser.add_argument("--champion", action="store_true", help="Use registered @champion model for --infer.")
+    args = parser.parse_args()
+
     data_dir = os.getenv("DATA_DIR", "data/raw")
     tbl = build_model_table(*clean_all(*load_raw(data_dir, suffix="base")))
 
-    if "--infer" in sys.argv:
-        probs, preds = predict_with_run(tbl)
+    if args.infer:
+        if args.run_id:
+            probs, preds = predict_with_run(tbl, run_id=args.run_id)
+        elif args.champion:
+            probs, preds = predict_with_champion(tbl)
+        else:
+            parser.error("--infer requires either --run-id <RUN_ID> or --champion.")
         log.info("Inference complete on %d rows — flagged %d orders (%.2f%%)",
                  len(preds), int(preds.sum()), 100 * preds.mean())
     else:
