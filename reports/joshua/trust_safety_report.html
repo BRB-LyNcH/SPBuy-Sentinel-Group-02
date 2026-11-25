@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>SP-buy Trust &amp; Safety Analytics (Joshua)</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 24px; color: #222; }
+    h1, h2 { color: #1b365d; }
+    table { border-collapse: collapse; width: 100%; margin-bottom: 24px; font-size: 13px; }
+    th, td { border: 1px solid #ccc; padding: 6px 10px; text-align: left; }
+    th { background-color: #f0f4f8; }
+    img { max-width: 100%; border: 1px solid #ddd; margin-bottom: 28px; }
+  </style>
+</head>
+<body>
+  <h1>SP-buy Trust &amp; Safety Business Analytics</h1>
+  <p><strong>Generated at:</strong> 2026-11-25 10:37:18 | <strong>Data Scope:</strong> ALL CUMULATIVE BATCHES</p>
+
+  <h2>0. RDS ETL Batch Audit Trail</h2>
+  <table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>id</th>
+      <th>batch_tag</th>
+      <th>loaded_at</th>
+      <th>customers_rows</th>
+      <th>orders_rows</th>
+      <th>labels_rows</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>1</td>
+      <td>base</td>
+      <td>2026-11-19 15:43:12</td>
+      <td>901312</td>
+      <td>949889</td>
+      <td>950318</td>
+    </tr>
+  </tbody>
+</table>
+
+  <h2>1. Payment Method &amp; Collection Type Risk Matrix</h2>
+  <table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>payment_method</th>
+      <th>collect_type</th>
+      <th>total_orders</th>
+      <th>fraud_orders</th>
+      <th>fraud_rate_pct</th>
+      <th>avg_fraud_order_sgd</th>
+      <th>total_fraud_gmv_sgd</th>
+      <th>total_fraud_refund_sgd</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>payment on delivery</td>
+      <td>delivery</td>
+      <td>312460</td>
+      <td>50186.0</td>
+      <td>16.06</td>
+      <td>6.22</td>
+      <td>312170.08</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>generic creditcard</td>
+      <td>delivery</td>
+      <td>70619</td>
+      <td>13425.0</td>
+      <td>19.01</td>
+      <td>7.78</td>
+      <td>104385.97</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>credit card</td>
+      <td>delivery</td>
+      <td>111431</td>
+      <td>8336.0</td>
+      <td>7.48</td>
+      <td>9.86</td>
+      <td>82209.41</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>antfinancial gcash</td>
+      <td>delivery</td>
+      <td>101192</td>
+      <td>8482.0</td>
+      <td>8.38</td>
+      <td>9.41</td>
+      <td>79847.49</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>cybersource</td>
+      <td>delivery</td>
+      <td>134080</td>
+      <td>4383.0</td>
+      <td>3.27</td>
+      <td>16.85</td>
+      <td>73845.28</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>online banking</td>
+      <td>delivery</td>
+      <td>123716</td>
+      <td>4882.0</td>
+      <td>3.95</td>
+      <td>13.27</td>
+      <td>64784.75</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>balance</td>
+      <td>delivery</td>
+      <td>25314</td>
+      <td>3973.0</td>
+      <td>15.69</td>
+      <td>7.29</td>
+      <td>28945.96</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>antfinancial bkash</td>
+      <td>delivery</td>
+      <td>16140</td>
+      <td>3629.0</td>
+      <td>22.48</td>
+      <td>4.86</td>
+      <td>17634.67</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>unknown</td>
+      <td>delivery</td>
+      <td>21003</td>
+      <td>1006.0</td>
+      <td>4.79</td>
+      <td>9.55</td>
+      <td>9604.15</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>jazzcash wallet</td>
+      <td>delivery</td>
+      <td>2446</td>
+      <td>1183.0</td>
+      <td>48.36</td>
+      <td>4.93</td>
+      <td>5830.86</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>invoice</td>
+      <td>delivery</td>
+      <td>1921</td>
+      <td>295.0</td>
+      <td>15.36</td>
+      <td>19.28</td>
+      <td>5686.85</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>antfinancial truemoney</td>
+      <td>delivery</td>
+      <td>9227</td>
+      <td>532.0</td>
+      <td>5.77</td>
+      <td>10.14</td>
+      <td>5392.16</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>boost wallet</td>
+      <td>delivery</td>
+      <td>5908</td>
+      <td>360.0</td>
+      <td>6.09</td>
+      <td>11.07</td>
+      <td>3984.45</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>antfinancial bkash</td>
+      <td>pickup</td>
+      <td>1748</td>
+      <td>1018.0</td>
+      <td>58.24</td>
+      <td>3.39</td>
+      <td>3450.33</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>generic creditcard</td>
+      <td>pickup</td>
+      <td>1699</td>
+      <td>628.0</td>
+      <td>36.96</td>
+      <td>4.68</td>
+      <td>2940.23</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>credit card</td>
+      <td>pickup</td>
+      <td>2808</td>
+      <td>982.0</td>
+      <td>34.97</td>
+      <td>2.74</td>
+      <td>2686.58</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>antfinancial gcash</td>
+      <td>pickup</td>
+      <td>1463</td>
+      <td>247.0</td>
+      <td>16.88</td>
+      <td>9.14</td>
+      <td>2257.27</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>no payment</td>
+      <td>delivery</td>
+      <td>576</td>
+      <td>191.0</td>
+      <td>33.16</td>
+      <td>7.87</td>
+      <td>1502.23</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>online banking</td>
+      <td>pickup</td>
+      <td>1264</td>
+      <td>109.0</td>
+      <td>8.62</td>
+      <td>11.73</td>
+      <td>1278.28</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>payment on delivery</td>
+      <td>pickup</td>
+      <td>164</td>
+      <td>81.0</td>
+      <td>49.39</td>
+      <td>13.85</td>
+      <td>1121.78</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>cybersource</td>
+      <td>pickup</td>
+      <td>1337</td>
+      <td>65.0</td>
+      <td>4.86</td>
+      <td>10.75</td>
+      <td>698.85</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>balance</td>
+      <td>pickup</td>
+      <td>622</td>
+      <td>179.0</td>
+      <td>28.78</td>
+      <td>3.73</td>
+      <td>668.07</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>adyen hpp molpay</td>
+      <td>delivery</td>
+      <td>835</td>
+      <td>37.0</td>
+      <td>4.43</td>
+      <td>10.27</td>
+      <td>379.91</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>cybersource applepay</td>
+      <td>delivery</td>
+      <td>569</td>
+      <td>18.0</td>
+      <td>3.16</td>
+      <td>20.82</td>
+      <td>374.70</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>unknown</td>
+      <td>pickup</td>
+      <td>498</td>
+      <td>54.0</td>
+      <td>10.84</td>
+      <td>6.72</td>
+      <td>362.89</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>paypal</td>
+      <td>delivery</td>
+      <td>359</td>
+      <td>24.0</td>
+      <td>6.69</td>
+      <td>10.86</td>
+      <td>260.52</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>boost wallet</td>
+      <td>pickup</td>
+      <td>180</td>
+      <td>26.0</td>
+      <td>14.44</td>
+      <td>6.94</td>
+      <td>180.40</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>invoice</td>
+      <td>pickup</td>
+      <td>42</td>
+      <td>9.0</td>
+      <td>21.43</td>
+      <td>15.43</td>
+      <td>138.89</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>jazzcash wallet</td>
+      <td>pickup</td>
+      <td>63</td>
+      <td>44.0</td>
+      <td>69.84</td>
+      <td>2.17</td>
+      <td>95.50</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>no payment</td>
+      <td>pickup</td>
+      <td>94</td>
+      <td>28.0</td>
+      <td>29.79</td>
+      <td>2.65</td>
+      <td>74.18</td>
+      <td>0.0</td>
+    </tr>
+    <tr>
+      <td>antfinancial truemoney</td>
+      <td>pickup</td>
+      <td>67</td>
+      <td>5.0</td>
+      <td>7.46</td>
+      <td>2.17</td>
+      <td>10.85</td>
+      <td>0.0</td>
+    </tr>
+  </tbody>
+</table>
+  <img src="q1_channel_risk_matrix.png" alt="Channel Risk Matrix">
+
+  <h2>2. Account Tenure &amp; Mobile Verification Vulnerability</h2>
+  <table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>tenure_cohort</th>
+      <th>verification_status</th>
+      <th>total_orders</th>
+      <th>fraud_orders</th>
+      <th>fraud_rate_pct</th>
+      <th>avg_order_sgd</th>
+      <th>fraud_gmv_sgd</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>0-1d (Legacy Cutoff)</td>
+      <td>Unverified</td>
+      <td>42</td>
+      <td>19.0</td>
+      <td>45.24</td>
+      <td>6.21</td>
+      <td>83.35</td>
+    </tr>
+    <tr>
+      <td>0-1d (Legacy Cutoff)</td>
+      <td>Verified</td>
+      <td>19919</td>
+      <td>8880.0</td>
+      <td>44.58</td>
+      <td>5.83</td>
+      <td>60866.87</td>
+    </tr>
+    <tr>
+      <td>2-7d (New)</td>
+      <td>Unverified</td>
+      <td>22</td>
+      <td>1.0</td>
+      <td>4.55</td>
+      <td>8.57</td>
+      <td>4.47</td>
+    </tr>
+    <tr>
+      <td>2-7d (New)</td>
+      <td>Verified</td>
+      <td>7042</td>
+      <td>2950.0</td>
+      <td>41.89</td>
+      <td>6.73</td>
+      <td>21361.66</td>
+    </tr>
+    <tr>
+      <td>8-30d (Early)</td>
+      <td>Unverified</td>
+      <td>87</td>
+      <td>5.0</td>
+      <td>5.75</td>
+      <td>9.74</td>
+      <td>34.87</td>
+    </tr>
+    <tr>
+      <td>8-30d (Early)</td>
+      <td>Verified</td>
+      <td>17132</td>
+      <td>6379.0</td>
+      <td>37.23</td>
+      <td>6.87</td>
+      <td>45797.56</td>
+    </tr>
+    <tr>
+      <td>31-90d (Growing)</td>
+      <td>Unverified</td>
+      <td>78</td>
+      <td>6.0</td>
+      <td>7.69</td>
+      <td>8.88</td>
+      <td>28.38</td>
+    </tr>
+    <tr>
+      <td>31-90d (Growing)</td>
+      <td>Verified</td>
+      <td>34320</td>
+      <td>7978.0</td>
+      <td>23.25</td>
+      <td>7.20</td>
+      <td>62342.53</td>
+    </tr>
+    <tr>
+      <td>90d+ (Established)</td>
+      <td>Unverified</td>
+      <td>410</td>
+      <td>43.0</td>
+      <td>10.49</td>
+      <td>6.30</td>
+      <td>278.99</td>
+    </tr>
+    <tr>
+      <td>90d+ (Established)</td>
+      <td>Verified</td>
+      <td>870049</td>
+      <td>77976.0</td>
+      <td>8.96</td>
+      <td>6.96</td>
+      <td>620647.52</td>
+    </tr>
+    <tr>
+      <td>Unknown</td>
+      <td>Unknown</td>
+      <td>2</td>
+      <td>0.0</td>
+      <td>0.00</td>
+      <td>3.48</td>
+      <td>0.00</td>
+    </tr>
+    <tr>
+      <td>Unknown</td>
+      <td>Verified</td>
+      <td>771</td>
+      <td>185.0</td>
+      <td>23.99</td>
+      <td>7.29</td>
+      <td>1464.94</td>
+    </tr>
+  </tbody>
+</table>
+  <img src="q2_tenure_verification_risk.png" alt="Tenure and Verification Risk">
+
+  <h2>3. Linked-Account Rings &amp; Top Repeat Fraud Customers</h2>
+  <h3>3a. Fraud Escalation by Linked Account Tier</h3>
+  <table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>linked_ring_tier</th>
+      <th>unique_customers</th>
+      <th>total_orders</th>
+      <th>fraud_orders</th>
+      <th>fraud_rate_pct</th>
+      <th>fraud_gmv_sgd</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>0 (Isolated)</td>
+      <td>2</td>
+      <td>2</td>
+      <td>0.0</td>
+      <td>0.00</td>
+      <td>0.00</td>
+    </tr>
+    <tr>
+      <td>1-3 (Small Ring)</td>
+      <td>524426</td>
+      <td>771987</td>
+      <td>65184.0</td>
+      <td>8.44</td>
+      <td>552082.16</td>
+    </tr>
+    <tr>
+      <td>4-10 (Medium Ring)</td>
+      <td>86016</td>
+      <td>157532</td>
+      <td>27388.0</td>
+      <td>17.39</td>
+      <td>184172.37</td>
+    </tr>
+    <tr>
+      <td>11+ (Large Ring)</td>
+      <td>11655</td>
+      <td>20353</td>
+      <td>11850.0</td>
+      <td>58.22</td>
+      <td>76656.61</td>
+    </tr>
+  </tbody>
+</table>
+  <h3>3b. Top 15 High-Loss Fraud Customers</h3>
+  <table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>country_code</th>
+      <th>customer_id</th>
+      <th>mobile_verified</th>
+      <th>num_associated_customers</th>
+      <th>num_refund_orders_last_50days</th>
+      <th>total_orders</th>
+      <th>fraud_orders</th>
+      <th>fraud_rate_pct</th>
+      <th>total_fraud_gmv_sgd</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>PH</td>
+      <td>d6739dc60a</td>
+      <td>1</td>
+      <td>4</td>
+      <td>0</td>
+      <td>1</td>
+      <td>1.0</td>
+      <td>100.00</td>
+      <td>662.88</td>
+    </tr>
+    <tr>
+      <td>TH</td>
+      <td>1c821e2892</td>
+      <td>1</td>
+      <td>4</td>
+      <td>41</td>
+      <td>78</td>
+      <td>35.0</td>
+      <td>44.87</td>
+      <td>585.07</td>
+    </tr>
+    <tr>
+      <td>MY</td>
+      <td>fa957680ed</td>
+      <td>1</td>
+      <td>7</td>
+      <td>2</td>
+      <td>71</td>
+      <td>30.0</td>
+      <td>42.25</td>
+      <td>445.08</td>
+    </tr>
+    <tr>
+      <td>TH</td>
+      <td>d596526102</td>
+      <td>1</td>
+      <td>2</td>
+      <td>0</td>
+      <td>2</td>
+      <td>2.0</td>
+      <td>100.00</td>
+      <td>437.71</td>
+    </tr>
+    <tr>
+      <td>TH</td>
+      <td>b6c0aebf58</td>
+      <td>1</td>
+      <td>100</td>
+      <td>0</td>
+      <td>5</td>
+      <td>5.0</td>
+      <td>100.00</td>
+      <td>422.64</td>
+    </tr>
+    <tr>
+      <td>MY</td>
+      <td>d7927b33d8</td>
+      <td>1</td>
+      <td>1</td>
+      <td>0</td>
+      <td>1</td>
+      <td>1.0</td>
+      <td>100.00</td>
+      <td>418.15</td>
+    </tr>
+    <tr>
+      <td>MY</td>
+      <td>67f791f9b1</td>
+      <td>1</td>
+      <td>7</td>
+      <td>4</td>
+      <td>71</td>
+      <td>43.0</td>
+      <td>60.56</td>
+      <td>388.61</td>
+    </tr>
+    <tr>
+      <td>MY</td>
+      <td>6c6d0f539c</td>
+      <td>1</td>
+      <td>2</td>
+      <td>1</td>
+      <td>19</td>
+      <td>6.0</td>
+      <td>31.58</td>
+      <td>378.16</td>
+    </tr>
+    <tr>
+      <td>MY</td>
+      <td>7ca7629aa2</td>
+      <td>1</td>
+      <td>4</td>
+      <td>0</td>
+      <td>76</td>
+      <td>8.0</td>
+      <td>10.53</td>
+      <td>308.69</td>
+    </tr>
+    <tr>
+      <td>PK</td>
+      <td>83c11d03e2</td>
+      <td>1</td>
+      <td>3</td>
+      <td>0</td>
+      <td>7</td>
+      <td>5.0</td>
+      <td>71.43</td>
+      <td>306.92</td>
+    </tr>
+    <tr>
+      <td>PK</td>
+      <td>e7e93f8885</td>
+      <td>1</td>
+      <td>66</td>
+      <td>1</td>
+      <td>22</td>
+      <td>18.0</td>
+      <td>81.82</td>
+      <td>301.99</td>
+    </tr>
+    <tr>
+      <td>MY</td>
+      <td>ebc22b1dcc</td>
+      <td>1</td>
+      <td>5</td>
+      <td>30</td>
+      <td>112</td>
+      <td>54.0</td>
+      <td>48.21</td>
+      <td>294.83</td>
+    </tr>
+    <tr>
+      <td>TH</td>
+      <td>9af86840af</td>
+      <td>1</td>
+      <td>7</td>
+      <td>0</td>
+      <td>2</td>
+      <td>2.0</td>
+      <td>100.00</td>
+      <td>291.87</td>
+    </tr>
+    <tr>
+      <td>PH</td>
+      <td>67f646536a</td>
+      <td>1</td>
+      <td>3</td>
+      <td>0</td>
+      <td>4</td>
+      <td>3.0</td>
+      <td>75.00</td>
+      <td>288.93</td>
+    </tr>
+    <tr>
+      <td>MY</td>
+      <td>e28fa6f56f</td>
+      <td>1</td>
+      <td>10</td>
+      <td>1</td>
+      <td>61</td>
+      <td>57.0</td>
+      <td>93.44</td>
+      <td>287.78</td>
+    </tr>
+  </tbody>
+</table>
+  <img src="q3_linked_rings_top_customers.png" alt="Linked Rings and Top Customers">
+</body>
+</html>
