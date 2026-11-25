@@ -31,9 +31,9 @@ import mlflow
 from mlflow.tracking import MlflowClient
 import pandas as pd
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
 
 import src.models as models_pkg
+from src.db.load_rds import get_engine
 from src.features import build_model_table
 
 logging.basicConfig(
@@ -65,24 +65,10 @@ def configure_environment() -> str:
     return clean_uri
 
 
-def get_rds_engine():
-    """Create a SQLAlchemy MySQL engine from externalized environment variables."""
-    required = ["RDS_HOST", "RDS_USER", "RDS_PASSWORD", "RDS_DB"]
-    missing = [key for key in required if not os.getenv(key)]
-    if missing:
-        raise EnvironmentError(f"Missing required RDS environment variables: {missing}")
-
-    uri = (
-        f"mysql+pymysql://{os.getenv('RDS_USER')}:{os.getenv('RDS_PASSWORD')}"
-        f"@{os.getenv('RDS_HOST')}:{os.getenv('RDS_PORT', '3306')}/{os.getenv('RDS_DB')}"
-    )
-    return create_engine(uri)
-
-
 def load_combined_data_from_rds() -> pd.DataFrame:
     """Load combined historical (_base) and newly ingested (_XXX) tables from RDS."""
     t0 = time.time()
-    engine = get_rds_engine()
+    engine = get_engine()
     customers = pd.read_sql("SELECT * FROM customers", con=engine)
     orders = pd.read_sql("SELECT * FROM orders", con=engine)
     labels = pd.read_sql("SELECT * FROM labels", con=engine)
