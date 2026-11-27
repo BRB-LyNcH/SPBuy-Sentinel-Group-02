@@ -25,15 +25,19 @@ Run on its own from the repo root (no database or MLflow needed):
     python -m src.etl.transform                         # data/raw/*_base.csv
     python -m src.etl.transform --suffix test            # data/raw/*_test.csv
     python -m src.etl.transform --suffix test --save     # also write data/processed/*_test_clean.csv
+    python -m src.db.load_rds --suffix test_clean --batch-tag test   # load those files (ALWAYS pass --batch-tag)
 
 Validation rules
 ----------------
 Errors stop the pipeline, because loading a broken batch would corrupt RDS or the models:
   * a table is empty after cleaning
-  * duplicate or missing keys: customers.customer_id, orders/labels (country_code, order_id)
+  * duplicate keys: customers.customer_id, orders/labels (country_code, order_id)
   * is_fraud not 0/1
   * modelling table missing a feature column, or contains the leaky refund_value as a feature
 Warnings are logged and the pipeline continues (new data can legitimately differ a little):
+  * rows with a missing key (customer_id / country_code / order_id) are DROPPED and counted - one bad row
+    must not stop a whole batch, and src.db.load_rds drops such rows too (it cannot store a NULL key)
+  * rows dropped for a missing key or a country_code longer than 2 characters (counted per table)
   * unknown country codes, unparsed order dates
   * labels whose order is missing (dropped by the inner join), customers missing for labels
   * fraud rate outside 1-50% (base data is ~11%)
@@ -59,6 +63,11 @@ KEYS = {
     "orders": ["country_code", "order_id"],     # order_id alone repeats across countries
     "labels": ["country_code", "order_id"],
 }
+REQUIRED = {  # columns that are NOT NULL in src/db/schema.sql; a row without them cannot be loaded
+    "customers": ["customer_id", "country_code"],
+    "orders": ["country_code", "order_id"],
+    "labels": ["country_code", "order_id", "customer_id"],
+}
 FRAUD_RATE_RANGE = (0.01, 0.50)   # outside this range -> warning (base data: ~11%)
 
 
@@ -77,7 +86,26 @@ class TransformResult:
     report: dict = field(default_factory=dict)   # row counts, warnings, timing (for logs)
 
 
+def drop_missing_keys(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, int]:
+    """Drop rows that lack a required key column (src/cleaning.py only drops missing IDs). Returns (df, n_dropped)."""
+    bad = df[REQUIRED[name]].isna().any(axis=1)
+    n = int(bad.sum())
+    return (df[~bad].reset_index(drop=True) if n else df), n
+
+
+def drop_long_country_codes(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, int]:
+    """Drop rows whose country_code is longer than 2 characters (the RDS column is CHAR(2): it cannot be stored).
+
+    Valid codes are exactly 2 letters, so e.g. 'MYS' or 'Malaysia' is a bad record, not something to truncate.
+    Missing codes are handled by drop_missing_keys(). Returns (df, n_dropped).
+    """
+    too_long = df["country_code"].notna() & (df["country_code"].astype(str).str.len() > 2)
+    n = int(too_long.sum())
+    return (df[~too_long].reset_index(drop=True) if n else df), n
+
+
 def _check_keys(df: pd.DataFrame, name: str, errors: list[str]) -> None:
+    # Missing keys are removed by drop_missing_keys() before validation, so this is only a safety net.
     keys = KEYS[name]
     missing = int(df[keys].isna().any(axis=1).sum())
     dups = int(df.duplicated(subset=keys).sum())
@@ -152,15 +180,29 @@ def transform_batch(customers_raw: pd.DataFrame, orders_raw: pd.DataFrame, label
     raw_rows = {"customers": len(customers_raw), "orders": len(orders_raw), "labels": len(labels_raw)}
 
     customers, orders, labels = clean_all(customers_raw, orders_raw, labels_raw)   # PBI-03 cleaning
+    customers, n_c = drop_missing_keys(customers, "customers")
+    orders, n_o = drop_missing_keys(orders, "orders")
+    labels, n_l = drop_missing_keys(labels, "labels")
+    dropped = {"customers": n_c, "orders": n_o, "labels": n_l}
+    customers, c_c = drop_long_country_codes(customers, "customers")
+    orders, c_o = drop_long_country_codes(orders, "orders")
+    labels, c_l = drop_long_country_codes(labels, "labels")
+    dropped_country = {"customers": c_c, "orders": c_o, "labels": c_l}
     table = build_model_table(customers, orders, labels)                          # PBI-04 features
 
     errors, warnings = validate(customers, orders, labels, table)
+    warnings = [f"{name}: {n} rows dropped because a required key {REQUIRED[name]} was missing"
+                for name, n in dropped.items() if n] + warnings
+    warnings = [f"{name}: {n} rows dropped because country_code is longer than 2 characters"
+                for name, n in dropped_country.items() if n] + warnings
     report = {
         "batch_tag": batch_tag,
         "raw_rows": raw_rows,
         "clean_rows": {"customers": len(customers), "orders": len(orders), "labels": len(labels)},
         "removed_rows": {k: raw_rows[k] - n for k, n in
                          (("customers", len(customers)), ("orders", len(orders)), ("labels", len(labels)))},
+        "dropped_missing_key": dropped,
+        "dropped_invalid_country": dropped_country,
         "model_rows": len(table),
         "fraud_rate": float(table[TARGET].mean()) if len(table) else None,
         "warnings": warnings,
@@ -185,7 +227,8 @@ def transform_batch(customers_raw: pd.DataFrame, orders_raw: pd.DataFrame, label
 def save_clean(result: TransformResult, out_dir: str | Path = "data/processed") -> list[Path]:
     """Write the clean tables as <table>_<batch_tag>_clean.csv (gitignored data/processed/).
 
-    These can be loaded later with: python -m src.db.load_rds --suffix <batch_tag>_clean
+    Load them later with: python -m src.db.load_rds --suffix <batch_tag>_clean --batch-tag <batch_tag>
+    (without --batch-tag the rows would be stored under the default tag "base").
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -215,6 +258,7 @@ def main() -> None:
     if args.save:
         for p in save_clean(result):
             print("saved", p)
+        print(f"load into RDS with: python -m src.db.load_rds --suffix {args.suffix}_clean --batch-tag {args.suffix}")
 
 
 if __name__ == "__main__":

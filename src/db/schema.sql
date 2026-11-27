@@ -1,5 +1,5 @@
 -- SP-buy fraud detection: RDS MySQL schema (PBI: create tables for the cleaned data)
--- Run once as the master user (MySQL Workbench or: mysql -h <host> -u <user> -p < rds/schema.sql)
+-- Run once as the master user (MySQL Workbench or: mysql -h <host> -u <user> -p < db/schema.sql)
 
 CREATE DATABASE IF NOT EXISTS ca1 CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 -- separate database for MLflow metadata (see mlflow-eb/); keeps app data and tracking data apart
