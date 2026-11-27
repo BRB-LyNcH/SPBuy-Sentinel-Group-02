@@ -16,12 +16,14 @@ preprocessor with scale=True.
 
 Interface shared by the whole team (PBI-20 retrains everyone's models with it):
 
-    from src.models.jayden_models import train_and_log
-    results = train_and_log(table, batch_tag="base")   # table = build_model_table(...)
+    from src.models.jayden_models import train_and_log, VERSIONS
+    results = train_and_log(table, batch_tag="base")                        # both versions
+    results = train_and_log(table, batch_tag="etl_01", versions=["v2_knn"])  # ONE version
 
 Run from the repo root:
     python -m src.models.jayden_models                     # base data in data/raw
     python -m src.models.jayden_models --batch-tag etl_01  # label runs after an ETL batch
+    python -m src.models.jayden_models --versions v2_knn   # retrain just one version
 
 Configuration (never hard-coded):
     MLFLOW_TRACKING_URI      team MLflow server; if unset, metrics are printed but not logged
@@ -144,6 +146,27 @@ NOTEBOOK_DEVIATION = {
 }
 
 
+VERSIONS = ("v2_svc_rbf", "v2_knn")
+
+# Not a team champion (the other members' models won the Scrum comparison), but kept so PBI-20 tooling that
+# looks for BEST_VERSION still works: PR-AUC of the two is about equal (0.457 vs ~0.46), and the SVC's cost
+# grows roughly linearly with rows whereas KNN scoring cost grows with training rows x queries.
+BEST_VERSION = "v2_svc_rbf"
+
+
+def _load_env() -> None:
+    """Read MLFLOW_TRACKING_URI etc. from the repo's .env (if python-dotenv is installed).
+
+    Called inside train_and_log so the script, notebooks and the ETL all pick up .env.
+    load_dotenv() never overwrites variables that are already set in the environment.
+    """
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+
+
 def build_models(n_features: int, n_rows: int) -> dict[str, tuple]:
     """Jayden's two tuned versions as (front_step, classifier).
 
@@ -193,18 +216,26 @@ def _logged_params(version: str, n_features_in: int, n_rows: int) -> dict:
             "svd__n_components": KNN_SVD_COMPONENTS if 0 < KNN_SVD_COMPONENTS < n_features_in else 0}
 
 
-def train_and_log(table: pd.DataFrame, batch_tag: str = "base") -> dict[str, dict]:
-    """Train both versions on one modelling table; log to MLflow if MLFLOW_TRACKING_URI is set.
+def train_and_log(table: pd.DataFrame, batch_tag: str = "base",
+                  versions: list[str] | None = None) -> dict[str, dict]:
+    """Train Jayden's versions on one modelling table; log to MLflow if MLFLOW_TRACKING_URI is set.
 
     Returns {version: metrics}. The ETL pipeline (PBI-20) calls this to retrain on old + new data.
+    versions limits which versions are trained (default: both), e.g. versions=["v2_knn"]. The shared
+    preprocessing (~5 s) is still done once, whichever versions are selected.
     """
+    unknown = [v for v in (versions or []) if v not in VERSIONS]
+    if unknown:
+        raise ValueError(f"{OWNER}: unknown version(s) {unknown}; choose from {list(VERSIONS)}")
     X_tr, X_va, X_te, y_tr, y_va, y_te = split_table(table)
 
+    _load_env()
     use_mlflow = bool(os.getenv("MLFLOW_TRACKING_URI"))
     if use_mlflow:
         import mlflow
         import mlflow.sklearn
-        mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
+        # a URI copied from the browser may end in "/#/": strip it so every entry point behaves the same
+        mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"].split("#")[0].rstrip("/"))
         mlflow.set_experiment(os.getenv("MLFLOW_EXPERIMENT", EXPERIMENT))
 
     # Shared preprocessing: fit once on train, transform each split once, reuse for both models
@@ -217,6 +248,8 @@ def train_and_log(table: pd.DataFrame, batch_tag: str = "base") -> dict[str, dic
 
     results: dict[str, dict] = {}
     for version, (front, clf) in build_models(Z_tr.shape[1], Z_tr.shape[0]).items():
+        if versions is not None and version not in versions:
+            continue
         start = time.time()
         if front is not None:
             front[1].fit(Z_tr)
@@ -258,17 +291,15 @@ def main() -> None:
     parser.add_argument("--data-dir", default=os.getenv("DATA_DIR", "data/raw"))
     parser.add_argument("--suffix", default="base", help="e.g. base -> customers_base.csv")
     parser.add_argument("--batch-tag", default="base", help="label for MLflow run names")
+    parser.add_argument("--versions", nargs="+", choices=VERSIONS, default=None,
+                        help="train only these versions (default: all)")
     args = parser.parse_args()
 
-    try:  # optional: read MLFLOW_TRACKING_URI etc. from a local .env file
-        from dotenv import load_dotenv
-        load_dotenv()
-    except ImportError:
-        pass
+    _load_env()
 
     table = build_model_table(*clean_all(*load_raw(args.data_dir, suffix=args.suffix)))
     print(f"Modelling table: {len(table):,} rows")
-    results = train_and_log(table, batch_tag=args.batch_tag)
+    results = train_and_log(table, batch_tag=args.batch_tag, versions=args.versions)
     print(pd.DataFrame(results).T.round(4).to_string())
 
 
