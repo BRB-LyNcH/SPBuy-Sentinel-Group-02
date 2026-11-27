@@ -63,6 +63,10 @@ def run_analytics(output_dir: str) -> dict:
         logger.info("%s", title)
         for line in result["findings_by_question"][key]:
             logger.info("  - %s", line)
+    for name, key in (("Q1a spend tiers", "q1_tiers"), ("Q1b order vs usual size", "q1_vs"), ("Q2 money flow by country", "q2"),
+                      ("Q3 same-day velocity", "q3")):
+        logger.info("%s (query result):\n%s", name, result["tables"][key].round(2).to_string(index=False))
+    logger.info("%s", result["scope"]["since_previous"]["text"])
     logger.info("Run time %.1fs: %s", result["seconds"], ", ".join(f"{k} {v}s" for k, v in result["timings"].items()))
     logger.info("Report: %s", result["report_path"])
     return result
