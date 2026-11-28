@@ -33,6 +33,8 @@ From other code (e.g. the ETL pipeline) - never opens a browser unless asked:
 Configuration (never hard-coded): DB_HOST / DB_USER / DB_PASSWORD / DB_NAME from .env, through
 src.db.load_rds.get_engine() (the team's one place that knows how to connect to RDS).
 Requires: pandas, sqlalchemy, pymysql, matplotlib, seaborn. RDS must run MySQL 8+ (window function in Q3).
+
+Note to team members: the extra JSON file is NOT NEEDED as far as I can personally tell. It is however, quite neat, so im planning on keeping it.
 """
 from __future__ import annotations
 
@@ -85,6 +87,26 @@ BLUE, ORANGE, INK, MUTED, GRID, GRAY = "#257de0", "#f47230", "#191919", "#666666
 
 
 _TIMINGS: dict[str, float] = {}   # seconds per step of the current run (shown in the report and the logs)
+
+
+# Business framing shown in the report (PBI-23: purpose + business question; PBI-24: interpretation in business terms)
+BUSINESS = {
+    "q1": {"title": "Q1  Customer spend profile",
+           "question": "Can analysts spot risky orders from who the customer is and what they normally spend, before the order is processed?",
+           "purpose": "Compare fraud rates across customers' 50-day spend tiers, and for orders that are much larger than that customer's usual order.",
+           "action": "Prioritise manual review for low-spend accounts and for orders far above a regular buyer's usual size; "
+                     "a relative rule ('2x the customer's norm') is fairer to big spenders than one fixed order-value cut-off."},
+    "q2": {"title": "Q2  Where the money goes: fraud loss vs refunds",
+           "question": "Which countries lose the most money to fraud, and how does that compare with what is paid out in refunds?",
+           "purpose": "Quantify, per country, the order value (GMV) lost to fraud, the refund payouts, and how fraud relates to refunded and never-refunded orders.",
+           "action": "Target fraud-prevention effort and budget at the countries with the highest fraud share of GMV, and track fraud loss "
+                     "separately from refund cost, since they behave differently."},
+    "q3": {"title": "Q3  Same-day order velocity",
+           "question": "Is a customer placing several orders on the same day a warning sign, and in which countries?",
+           "purpose": "Group orders by how many orders the same customer placed on the same date and compare fraud rates, per country.",
+           "action": "Add a velocity check (flag a customer's 2nd-3rd order in a day for review), tuned per country, and review the heaviest buyers separately."},
+}
+HISTORY_FILE = "run_history.json"
 
 
 class AnalyticsError(RuntimeError):
@@ -566,6 +588,12 @@ def _table(df: pd.DataFrame, ints: tuple[str, ...] = (), dec: dict[str, int] | N
     return out.to_html(index=False, border=0, classes="tbl", na_rep="")
 
 
+def _biz(q: str) -> str:
+    b = BUSINESS[q]
+    return (f"<p><b>Business question:</b> {html.escape(b['question'])}<br><b>What this analysis does:</b> {html.escape(b['purpose'])}<br>"
+            f"<b>What to do with it:</b> {html.escape(b['action'])}</p>")
+
+
 def write_report(path: Path, charts: dict[str, Path], tables: dict[str, pd.DataFrame], findings: dict[str, list[str]],
                  scope: dict, batches: pd.DataFrame) -> Path:
     li = lambda items: "".join(f"<li>{html.escape(x)}</li>" for x in items) or "<li>Not enough data yet.</li>"
@@ -596,6 +624,7 @@ def write_report(path: Path, charts: dict[str, Path], tables: dict[str, pd.DataF
 <p class="meta">Generated {datetime.now():%Y-%m-%d %H:%M:%S} &middot; scope: <b>entire dataset</b> (history + all ETL batches in RDS) &middot;
 {scope['labelled_orders']:,} labelled orders, {int(cov['fraud_orders'].sum()):,} fraud ({100.0 * cov['fraud_orders'].sum() / cov['labelled_orders'].sum():.2f}%).</p>
 {batch_note}
+<p class="meta">{html.escape(scope['since_previous']['text'])}</p>
 <p class="meta">Run time: <b>{scope['seconds_so_far']}s</b> before writing this file ({', '.join(f"{html.escape(k)} {v}s" for k, v in scope['timings'].items())}).
 Only three heavy queries hit the database (one per question), all aggregated inside RDS.</p>
 
@@ -604,21 +633,24 @@ Only three heavy queries hit the database (one per question), all aggregated ins
 <p><b>Q2 Where the money goes</b></p><ul>{li(findings['q2'])}</ul>
 <p><b>Q3 Same-day order velocity</b></p><ul>{li(findings['q3'])}</ul></div>
 
-<h2>Q1  Customer spend profile</h2>
+<h2>{BUSINESS['q1']['title']}</h2>
+{_biz('q1')}
 <p class="note">A customer's 50-day spend and their usual order size are known when an order arrives, so both can be used at review time.
 The "usual order" is 50-day spend divided by 50-day order count; it is only reliable for regular buyers, so occasional buyers are shown separately.</p>
 {_img(charts['q1'], 'Customer spend profile')}
 {_table(tiers_view, ints=('orders', 'fraud_orders'), dec={'fraud_rate_pct': 1, 'lift': 2, 'share_of_orders_pct': 1, 'share_of_fraud_pct': 1, 'fraud_gmv_sgd': 0})}
 {_table(vs_view, ints=('orders', 'fraud_orders'), dec={'fraud_rate_pct': 1})}
 
-<h2>Q2  Where the money goes: fraud loss vs refunds</h2>
+<h2>{BUSINESS['q2']['title']}</h2>
+{_biz('q2')}
 <p class="note">GMV = total order value. Fraud loss = value of orders labelled fraud. Refunds = refund_value paid out.
 Refund information only exists after an order is processed (it is excluded from the models for that reason), so this view is about cost, not about review rules.</p>
 {_img(charts['q2'], 'Money lost to fraud vs refunds')}
 {_table(q2_view, ints=('orders',), dec={'gmv_sgd': 0, 'fraud_gmv_sgd': 0, 'fraud_pct_of_gmv': 1, 'refund_sgd': 0, 'refund_pct_of_gmv': 1,
                                        'refund_to_fraud_ratio': 2, 'refunded_orders_pct': 1, 'fraud_rate_all_pct': 1, 'fraud_rate_unrefunded_pct': 1})}
 
-<h2>Q3  Same-day order velocity</h2>
+<h2>{BUSINESS['q3']['title']}</h2>
+{_biz('q3')}
 <p class="note">Orders are grouped by how many orders the same customer placed on the same calendar date (the data holds dates, not times).
 Lift compares each country's rate with its own single-order rate, because countries differ a lot in base fraud rate. Cells under {MIN_CELL_ORDERS} orders are not charted.</p>
 {_img(charts['q3'], 'Same-day velocity')}
@@ -632,6 +664,37 @@ Lift compares each country's rate with its own single-order rate, because countr
 </body></html>"""
     path.write_text(page, encoding="utf-8")
     return path
+
+
+def compare_with_previous(out_dir: Path, scope: dict, fraud_rate_pct: float) -> dict:
+    """Compare this run with the previous one (kept in run_history.json) and append this run.
+
+    This is the evidence that re-running picks up newly loaded data: the report and the log say how many
+    labelled orders and which batches are new since the last run.
+    """
+    import json
+    path = out_dir / HISTORY_FILE
+    try:
+        history = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        history = []
+    now = {"run_at": datetime.now().isoformat(timespec="seconds"), "labelled_orders": scope["labelled_orders"],
+           "batches": scope["batches"], "fraud_rate_pct": round(fraud_rate_pct, 3)}
+    prev = history[-1] if history else None
+    if prev is None:
+        diff = {"first_run": True, "text": "First run: no earlier run to compare with."}
+    else:
+        added = now["labelled_orders"] - prev["labelled_orders"]
+        new_batches = [b for b in now["batches"] if b not in prev["batches"]]
+        diff = {"first_run": False, "added_orders": added, "new_batches": new_batches, "previous_run": prev["run_at"],
+                "text": (f"Since the previous run ({prev['run_at']}): {added:+,} labelled orders, "
+                         f"{('new batches ' + ', '.join(new_batches)) if new_batches else 'no new batches'}, "
+                         f"fraud rate {prev['fraud_rate_pct']:.2f}% -> {now['fraud_rate_pct']:.2f}%.")}
+    try:
+        path.write_text(json.dumps((history + [now])[-20:], indent=1), encoding="utf-8")
+    except OSError as exc:
+        log.warning("Could not save %s (%s) - run comparison will not be available next time", path, exc)
+    return diff
 
 
 def open_in_browser(path: str | Path) -> bool:
@@ -682,6 +745,9 @@ def run_jayden_analytics(output_dir: str | Path = REPORT_DIR, engine: Any = None
     charts = generate_charts(q1_tiers, q1_vs, q2, q3, out_dir)
     _TIMINGS["Charts"] = round(time.time() - t1, 1)
     tables = {"coverage": coverage, "q1_tiers": q1_tiers, "q1_vs": q1_vs, "q2": q2, "q3": q3}
+    fraud_rate = 100.0 * float(coverage["fraud_orders"].sum()) / scope["labelled_orders"]
+    scope["since_previous"] = compare_with_previous(out_dir, scope, fraud_rate)
+    log.info("%s", scope["since_previous"]["text"])
     scope["timings"] = dict(_TIMINGS)
     scope["seconds_so_far"] = round(time.time() - t0, 1)
     report = write_report(out_dir / REPORT_NAME, charts, tables, findings, scope, batches)
