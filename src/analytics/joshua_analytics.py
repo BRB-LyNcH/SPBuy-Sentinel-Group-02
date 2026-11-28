@@ -1,19 +1,42 @@
 """
-PBI-23: Joshua's Individual Business Analytics Module for SP-buy Trust & Safety.
+PBI-23: Joshua's business analytics for SP-buy Trust & Safety analysts.
 
-Imports the shared RDS retrieval helpers from `src.analytics.pull_rds_analytics`,
-executes 3 SQL business queries across combined historical and newly arrived batches,
-and generates Seaborn/Matplotlib charts + an HTML dashboard in `reports/joshua/`.
+Three questions, each answered by a SQL query that runs INSIDE RDS over the ENTIRE dataset
+(historical base data + every ETL batch loaded so far unless --batch-tag is passed), so only
+small aggregate tables travel to Python. Pandas / matplotlib / seaborn then turn them into
+charts and a report:
 
-Run standalone from repo root:
-    python -m src.analytics.joshua_analytics
+  Q1  Channel risk matrix          Which payment method + collection type combinations carry the
+                                   highest fraud rate and cumulative fraud GMV (SGD)?
+  Q2  Account tenure & mobile      How do fraud rate and exposure change across account age cohorts
+      verification                 (including the <=1d legacy cutoff) split by mobile_verified?
+  Q3  Linked rings & repeat fraud  How does multi-account clustering (num_associated_customers)
+                                   escalate fraud rate, and who are the top 15 repeat-fraud accounts?
+
+Outputs (default reports/joshua/):
+three PNG charts + ONE HTML report (trust_safety_report.html).
+
+Run from the repo root (no other analytics file is needed):
+    python -m src.analytics.joshua_analytics               # run + open the report in the browser
+    python -m src.analytics.joshua_analytics --no-open     # run only
     python -m src.analytics.joshua_analytics --batch-tag etl_02
+Prefect flow for the same analysis:  python -m src.analytics.joshua_flow
+
+From other code (e.g. the ETL pipeline) - never opens a browser unless asked:
+    from src.analytics.joshua_analytics import run_joshua_analytics
+    result = run_joshua_analytics()                        # result["report_path"], result["findings"]
+
+Configuration (never hard-coded): DB_HOST / DB_USER / DB_PASSWORD / DB_NAME from .env, through
+src.db.load_rds.get_engine().
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import logging
+import time
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -23,17 +46,111 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
-from sqlalchemy.engine import Engine
-
-from src.analytics.pull_rds_analytics import pull_all_for_analytics, run_sql_query
-from src.db.load_rds import get_engine
 
 log = logging.getLogger(__name__)
 
+REPORT_DIR = Path("reports/joshua")
+REPORT_NAME = "trust_safety_report.html"
 
+
+class AnalyticsError(RuntimeError):
+    """A query or the data scope check failed; the message says which and what to try."""
+
+
+# ---------------------------------------------------------------------------------------------
+# Database access (self-contained: no shared analytics utility file, matching Jayden's pattern)
+# ---------------------------------------------------------------------------------------------
+@functools.lru_cache(maxsize=1)
+def _default_engine():
+    """One shared engine (connection pool) per process, built from .env by the team's get_engine()."""
+    try:
+        from src.db.load_rds import get_engine
+        return get_engine()
+    except SystemExit as exc:
+        raise AnalyticsError(f"Database configuration incomplete: {exc}") from exc
+
+
+def _hint(exc: BaseException) -> str:
+    name, msg = type(exc).__name__, str(exc)
+    if "OperationalError" in name or "Can't connect" in msg or "timed out" in msg or "Lost connection" in msg:
+        return ("cannot reach RDS: check DB_HOST / DB_USER / DB_PASSWORD in .env, that the RDS instance is running "
+                "(AWS Learner Lab started) and that its security group allows this computer")
+    if "ProgrammingError" in name or "doesn't exist" in msg or "Unknown column" in msg:
+        return "a table or column is missing: run src/db/schema.sql and load a batch first (python -m src.db.load_rds)"
+    return ""
+
+
+def _query(
+    sql: str,
+    name: str,
+    params: dict[str, Any] | None = None,
+    engine: Any = None,
+) -> pd.DataFrame:
+    """Run one read-only SQL query and return its result. Failures name the query and give a hint."""
+    from sqlalchemy import text
+
+    eng = engine or _default_engine()
+    t0 = time.time()
+    try:
+        with eng.connect() as conn:
+            df = pd.read_sql(text(sql), con=conn, params=params or {})
+    except Exception as exc:  # noqa: BLE001
+        hint = _hint(exc)
+        raise AnalyticsError(
+            f"Query '{name}' failed: {type(exc).__name__}: {exc}" + (f"  Hint: {hint}" if hint else "")
+        ) from exc
+    secs = time.time() - t0
+    log.info("%s: %s rows back from RDS in %.1fs", name, f"{len(df):,}", secs)
+    return df
+
+
+def _num(df: pd.DataFrame, ints: tuple[str, ...] = (), floats: tuple[str, ...] = ()) -> pd.DataFrame:
+    """MySQL SUM()/AVG() come back as DECIMAL (object): turn them into proper int / float columns."""
+    for c in ints:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c]).fillna(0).astype("int64")
+    for c in floats:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c]).fillna(0.0).astype("float64")
+    return df
+
+
+def quick_scope(engine: Any = None) -> pd.DataFrame:
+    """Labelled orders and fraud per batch_tag, straight from the labels table."""
+    df = _num(
+        _query(
+            "SELECT COALESCE(batch_tag, 'unknown') AS batch_tag, COUNT(*) AS labelled_orders, "
+            "SUM(is_fraud) AS fraud_orders FROM labels GROUP BY COALESCE(batch_tag, 'unknown') ORDER BY 1",
+            "Scope check",
+            engine=engine,
+        ),
+        ints=("labelled_orders", "fraud_orders"),
+    )
+    if df.empty:
+        raise AnalyticsError("RDS has no labels. Load a batch first: python -m src.db.load_rds")
+    return df
+
+
+def fetch_etl_batches(engine: Any = None) -> pd.DataFrame:
+    """ETL audit trail (newest first). Missing table is not fatal: the report just omits it."""
+    try:
+        return _query(
+            "SELECT id, batch_tag, loaded_at, customers_rows, orders_rows, labels_rows "
+            "FROM etl_batches ORDER BY loaded_at DESC, id DESC LIMIT 10",
+            "ETL batch log",
+            engine=engine,
+        )
+    except AnalyticsError as exc:
+        log.warning("%s - report will not show the ETL batch log", exc)
+        return pd.DataFrame(columns=["id", "batch_tag", "loaded_at", "customers_rows", "orders_rows", "labels_rows"])
+
+
+# ---------------------------------------------------------------------------------------------
+# Analytical Queries (Q1, Q2, Q3)
+# ---------------------------------------------------------------------------------------------
 def query_1_channel_risk_matrix(
     batch_tag: str | None = None,
-    engine: Engine | None = None,
+    engine: Any = None,
 ) -> pd.DataFrame:
     """
     Query 1: Payment Method & Collection Type Risk Matrix.
@@ -62,12 +179,17 @@ def query_1_channel_risk_matrix(
         HAVING COUNT(*) >= 20
         ORDER BY total_fraud_gmv_sgd DESC, fraud_rate_pct DESC
     """
-    return run_sql_query(sql, params=params, engine=engine)
+    df = _query(sql, "Q1 channel risk matrix", params=params, engine=engine)
+    return _num(
+        df,
+        ints=("total_orders", "fraud_orders"),
+        floats=("fraud_rate_pct", "avg_fraud_order_sgd", "total_fraud_gmv_sgd", "total_fraud_refund_sgd"),
+    )
 
 
 def query_2_tenure_and_verification(
     batch_tag: str | None = None,
-    engine: Engine | None = None,
+    engine: Any = None,
 ) -> pd.DataFrame:
     """
     Query 2: Account Tenure Cohort & Mobile Verification Vulnerability.
@@ -117,12 +239,17 @@ def query_2_tenure_and_verification(
             ),
             verification_status
     """
-    return run_sql_query(sql, params=params, engine=engine)
+    df = _query(sql, "Q2 tenure & verification", params=params, engine=engine)
+    return _num(
+        df,
+        ints=("total_orders", "fraud_orders"),
+        floats=("fraud_rate_pct", "avg_order_sgd", "fraud_gmv_sgd"),
+    )
 
 
 def query_3_linked_rings_and_top_customers(
     batch_tag: str | None = None,
-    engine: Engine | None = None,
+    engine: Any = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Query 3: Linked-Account Ring Escalation & Top 15 Repeat-Fraud Customers.
@@ -191,11 +318,22 @@ def query_3_linked_rings_and_top_customers(
         LIMIT 15
     """
 
-    ring_df = run_sql_query(ring_sql, params=params, engine=engine)
-    top_cust_df = run_sql_query(top_cust_sql, params=params, engine=engine)
+    ring_df = _num(
+        _query(ring_sql, "Q3a linked account rings", params=params, engine=engine),
+        ints=("unique_customers", "total_orders", "fraud_orders"),
+        floats=("fraud_rate_pct", "fraud_gmv_sgd"),
+    )
+    top_cust_df = _num(
+        _query(top_cust_sql, "Q3b top repeat fraud customers", params=params, engine=engine),
+        ints=("total_orders", "fraud_orders"),
+        floats=("fraud_rate_pct", "total_fraud_gmv_sgd"),
+    )
     return ring_df, top_cust_df
 
 
+# ---------------------------------------------------------------------------------------------
+# Charts & Report
+# ---------------------------------------------------------------------------------------------
 def generate_charts(
     q1_df: pd.DataFrame,
     q2_df: pd.DataFrame,
@@ -265,29 +403,39 @@ def generate_charts(
     return saved
 
 
+def open_in_browser(path: str | Path) -> bool:
+    """Open the report in the default web browser. Returns False if that is not possible."""
+    uri = Path(path).resolve().as_uri()
+    try:
+        ok = bool(webbrowser.open(uri, new=2))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not open a browser (%s). Open this file manually: %s", exc, uri)
+        return False
+    if not ok:
+        log.warning("No web browser could be opened automatically. Open this file manually: %s", uri)
+    return ok
+
+
 def run_joshua_analytics(
     batch_tag: str | None = None,
-    output_dir: str | Path = "reports/joshua",
-    engine: Engine | None = None,
+    output_dir: str | Path = REPORT_DIR,
+    engine: Any = None,
+    open_browser: bool = False,
 ) -> dict[str, Any]:
     """
-    Entry point callable standalone or as a Prefect task whenever a new batch arrives in RDS.
+    Entry point callable standalone, by run_analytics.py, or as a Prefect task.
     """
-    eng = engine or get_engine()
+    eng = engine or _default_engine()
     out_path = Path(output_dir)
 
-    # Pull shared RDS snapshot (audit trail + base/joined tables)
-    snapshot = pull_all_for_analytics(batch_tag=batch_tag, engine=eng)
-    batches_df = snapshot["etl_batches"]
-
-    # Execute 3 analytical SQL queries on RDS
+    batches_df = fetch_etl_batches(engine=eng)
     q1_df = query_1_channel_risk_matrix(batch_tag=batch_tag, engine=eng)
     q2_df = query_2_tenure_and_verification(batch_tag=batch_tag, engine=eng)
     ring_df, top_cust_df = query_3_linked_rings_and_top_customers(batch_tag=batch_tag, engine=eng)
 
     chart_paths = generate_charts(q1_df, q2_df, ring_df, top_cust_df, out_path)
 
-    html_path = out_path / "trust_safety_report.html"
+    html_path = out_path / REPORT_NAME
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     scope_label = batch_tag if batch_tag else "ALL CUMULATIVE BATCHES"
 
@@ -332,13 +480,16 @@ def run_joshua_analytics(
     html_path.write_text(html, encoding="utf-8")
     log.info("Joshua analytics completed. Report saved to %s", html_path.resolve())
 
+    if open_browser:
+        open_in_browser(html_path)
+
     return {
         "batches": batches_df,
         "q1_channel": q1_df,
         "q2_tenure": q2_df,
         "q3_rings": ring_df,
         "q3_top_customers": top_cust_df,
-        "report_path": str(html_path),
+        "report_path": str(html_path.resolve()),
         "charts": [str(p) for p in chart_paths],
     }
 
@@ -347,10 +498,20 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     parser = argparse.ArgumentParser(description="Run Joshua's PBI-23 Trust & Safety analytics on AWS RDS.")
     parser.add_argument("--batch-tag", default=None, help="Optional batch_tag filter (default: all batches in RDS).")
-    parser.add_argument("--output-dir", default="reports/joshua", help="Directory for charts and HTML report.")
+    parser.add_argument("--output-dir", default=str(REPORT_DIR), help="Directory for charts and HTML report.")
+    parser.add_argument("--no-open", action="store_true", help="Do not open the report in the web browser.")
     args = parser.parse_args()
 
-    res = run_joshua_analytics(batch_tag=args.batch_tag, output_dir=args.output_dir)
+    try:
+        res = run_joshua_analytics(
+            batch_tag=args.batch_tag,
+            output_dir=args.output_dir,
+            open_browser=not args.no_open,
+        )
+    except AnalyticsError as exc:
+        log.error("%s", exc)
+        raise SystemExit(1) from exc
+
     print("\n=== QUERY 1: CHANNEL RISK MATRIX (TOP 10) ===")
     print(res["q1_channel"].head(10).to_string(index=False))
     print("\n=== QUERY 2: TENURE & VERIFICATION ===")
