@@ -26,7 +26,11 @@ Hands-off trigger: start a run of the deployment with the three URLs as paramete
   from src.etl.etl_flow import trigger
   trigger("https://host/customers_etl_02.csv", "https://host/orders_etl_02.csv", "https://host/labels_etl_02.csv")
 
-Other parameters: batch_tag, force, skip_retrain, champions (["joshua:v2_hgb", "joshua:v3_hgb_tuned"]).
+  # 4. data already in RDS: skip the data input, read ALL of RDS and retrain the champions
+  python -m src.etl.etl_flow --retrain-only
+  prefect deployment run 'spbuy-etl/spbuy-etl' --param retrain_only=true
+
+Other parameters: batch_tag, force, skip_retrain, retrain_only, champions (["joshua:v2_hgb", "joshua:v3_hgb_tuned"]).
 """
 from __future__ import annotations
 
@@ -83,47 +87,60 @@ def t_retrain(tag, champions, engine):
 @flow(name=FLOW_NAME, log_prints=True)
 def etl_flow(customers_url: str | None = None, orders_url: str | None = None, labels_url: str | None = None,
              batch_tag: str | None = None, suffix: str | None = None, data_dir: str = "data/raw",
-             force: bool = False, skip_retrain: bool = False, champions: list[str] | None = None,
-             budget_seconds: int = P.BUDGET_SECONDS) -> dict:
-    """URLs -> fetch -> transform -> load RDS -> retrain the two champions, within the time budget."""
+             force: bool = False, skip_retrain: bool = False, retrain_only: bool = False,
+             champions: list[str] | None = None, budget_seconds: int = P.BUDGET_SECONDS) -> dict:
+    """URLs -> fetch -> transform -> load RDS -> retrain the two champions, within the time budget.
+
+    retrain_only=True skips the data input: it reads ALL data already in RDS and retrains the champions
+    (batch_tag optional, default retrain_<date>_<time>)."""
     import time
     log = get_run_logger()
     t0 = time.time()
     stage: dict[str, float] = {}
 
-    def timed(name, fut_or_val, t_start):
+    def timed(name, value, t_start):
         stage[name] = round(time.time() - t_start, 1)
         log.info("[%s] %.1fs (total %.1fs / %ds)", name, stage[name], time.time() - t0, budget_seconds)
-        return fut_or_val
+        return value
 
-    if not suffix and not (customers_url and orders_url and labels_url):
+    if retrain_only and skip_retrain:
+        raise ValueError("retrain_only and skip_retrain together would do nothing")
+    if not retrain_only and not suffix and not (customers_url and orders_url and labels_url):
         raise ValueError("give all three URLs (customers_url, orders_url, labels_url), or suffix to replay saved files")
 
-    t = time.time()
-    tag, c, o, l, info = timed("ingest", t_ingest(customers_url, orders_url, labels_url, batch_tag, suffix, data_dir), t)
-    log.info("batch '%s': %d customers / %d orders / %d labels (%s)", tag, len(c), len(o), len(l), info["source"])
-
-    t = time.time()
-    tr = timed("transform", t_transform(c, o, l, tag), t)
-    counts = {"customers": len(tr.customers), "orders": len(tr.orders), "labels": len(tr.labels)}
-    del c, o, l
-
+    # champion lookup does not depend on the data: start it now, collect it when it is needed
+    champ_future = None if skip_retrain else t_champions.submit(champions)
     engine = P._engine()
-    t = time.time()
-    seen = timed("guard", t_guard(engine, tag), t)
-    if seen and not force:
-        raise RuntimeError(f"batch_tag '{tag}' is already loaded ({seen}x). Pass force=True to run it again on purpose.")
+    counts, in_rds = {}, {}
 
-    t = time.time()
-    timed("load", t_load(tr, engine), t)
-    t = time.time()
-    in_rds = timed("verify_load", t_verify(engine, tag, counts), t)
-    del tr
+    if retrain_only:
+        tag = batch_tag or P.default_retrain_tag()
+        log.info("retrain_only: skipping fetch/transform/load; retraining on ALL data in RDS as '%s'", tag)
+    else:
+        t = time.time()
+        tag, c, o, l, info = timed("ingest", t_ingest(customers_url, orders_url, labels_url, batch_tag, suffix, data_dir), t)
+        log.info("batch '%s': %d customers / %d orders / %d labels (%s)", tag, len(c), len(o), len(l), info["source"])
+
+        t = time.time()
+        tr = timed("transform", t_transform(c, o, l, tag), t)
+        counts = {"customers": len(tr.customers), "orders": len(tr.orders), "labels": len(tr.labels)}
+        del c, o, l
+
+        t = time.time()
+        seen = timed("guard", t_guard(engine, tag), t)
+        if seen and not force:
+            raise RuntimeError(f"batch_tag '{tag}' is already loaded ({seen}x). Pass force=True to run it again on purpose.")
+
+        t = time.time()
+        timed("load", t_load(tr, engine), t)
+        t = time.time()
+        in_rds = timed("verify_load", t_verify(engine, tag, counts), t)
+        del tr
 
     sel, retrained = None, False
     if not skip_retrain:
         t = time.time()
-        sel = timed("champions", t_champions(champions), t)
+        sel = timed("champions", champ_future.result(), t)       # normally already done
         t = time.time()
         timed("retrain", t_retrain(tag, sel.champions, engine), t)
         retrained = True
@@ -136,7 +153,7 @@ def etl_flow(customers_url: str | None = None, orders_url: str | None = None, la
     create_markdown_artifact(
         key="etl-summary",
         description=f"ETL batch {tag}",
-        markdown=(f"# ETL batch `{tag}`\n\n- loaded: {counts}\n- in RDS with this tag: {in_rds}\n"
+        markdown=(f"# ETL batch `{tag}`\n\n- loaded: {counts or 'nothing (retrain only)'}\n- in RDS with this tag: {in_rds or '-'}\n"
                   f"- champions ({sel.source if sel else 'skipped'}): {[x.label for x in sel.champions] if sel else '-'}\n"
                   f"- fallback reason: {sel.reason if sel and sel.reason else '-'}\n"
                   f"- total: **{total}s** of {budget_seconds}s {'OK' if ok else 'OVER BUDGET'}\n\n"
@@ -162,6 +179,8 @@ def main() -> None:
     p.add_argument("--suffix")
     p.add_argument("--force", action="store_true")
     p.add_argument("--skip-retrain", action="store_true")
+    p.add_argument("--retrain-only", "--from-rds", dest="retrain_only", action="store_true",
+                   help="skip the data input: read ALL data already in RDS and retrain the champions")
     p.add_argument("--champions", nargs="+", metavar="OWNER:VERSION")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO)
@@ -169,7 +188,7 @@ def main() -> None:
         etl_flow.serve(name=DEPLOYMENT_NAME)
         return
     etl_flow(a.customers_url, a.orders_url, a.labels_url, batch_tag=a.batch_tag, suffix=a.suffix, force=a.force,
-             skip_retrain=a.skip_retrain, champions=a.champions)
+             skip_retrain=a.skip_retrain, retrain_only=a.retrain_only, champions=a.champions)
 
 
 if __name__ == "__main__":

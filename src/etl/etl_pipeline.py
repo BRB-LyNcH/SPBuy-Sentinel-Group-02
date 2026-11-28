@@ -16,7 +16,9 @@ Safety rules
   * champions come from the MLflow registry aliases, else the pinned pair (src/etl/champions.py)
   * after retraining, each champion must have a run for this batch_tag in MLflow
   * MLflow down at retrain time: the data is already loaded; the run fails loudly and
-    `--only-retrain --batch-tag <tag>` repeats just that stage
+    `--only-retrain` repeats just that stage (it also works any time, to retrain on everything already in RDS)
+  * the champion lookup and the RDS connection setup run in the background while the data is fetched/loaded,
+    and the two champions are trained at the same time (see src/retrain_models.py), to fit the 180 s budget
 
 Run from the repo root (needs .env with DB_* and MLFLOW_TRACKING_URI):
 
@@ -35,8 +37,9 @@ Run from the repo root (needs .env with DB_* and MLFLOW_TRACKING_URI):
   # check everything but touch neither RDS nor MLflow
   python -m src.etl.etl_pipeline --suffix etl_02 --dry-run
 
-  # data already loaded, only (re)train the champions
-  python -m src.etl.etl_pipeline --only-retrain --batch-tag etl_02
+  # data already in RDS: skip the data input, read ALL of RDS and retrain the champions (tag: retrain_<date>_<time>)
+  python -m src.etl.etl_pipeline --only-retrain
+  python -m src.etl.etl_pipeline --from-rds --batch-tag etl_02        # same, with your own tag (alias of --only-retrain)
 
   # skip retraining / pick the models by hand / fail if over 180 s
   python -m src.etl.etl_pipeline --suffix etl_02 --skip-retrain
@@ -50,6 +53,7 @@ from __future__ import annotations
 import argparse
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -164,20 +168,45 @@ def retrain(batch_tag: str, champions, engine=None) -> dict:
 # ---------------------------------------------------------------------------
 # Whole pipeline
 # ---------------------------------------------------------------------------
+def default_retrain_tag() -> str:
+    """Tag for a retrain on the data already in RDS (no new batch): retrain_<date>_<time>."""
+    return time.strftime("retrain_%Y%m%d_%H%M")
+
+
+def _connect_engine():
+    """Build the RDS engine and open one connection, so the first real query does not pay the setup cost."""
+    from sqlalchemy import text
+    engine = _engine()
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+    return engine
+
+
 def run_etl(customers_url=None, orders_url=None, labels_url=None, *, suffix=None, data_dir="data/raw",
             batch_tag=None, force=False, skip_retrain=False, only_retrain=False, dry_run=False,
             champions=None, budget_seconds=BUDGET_SECONDS, strict_budget=False, engine=None) -> ETLResult:
-    if only_retrain and not batch_tag:
-        raise ValueError("--only-retrain needs --batch-tag (the tag already loaded in RDS)")
+    """only_retrain=True skips fetch/transform/load: it reads ALL of RDS and retrains the champions.
+    batch_tag is then optional (default retrain_<date>_<time>)."""
+    if only_retrain and skip_retrain:
+        raise ValueError("--only-retrain and --skip-retrain together would do nothing")
     if not only_retrain and not suffix and not (customers_url and orders_url and labels_url):
         raise ValueError("give all three URLs (customers, orders, labels), or --suffix to replay saved files")
-
+    if only_retrain:
+        batch_tag = batch_tag or default_retrain_tag()
     if champions and not skip_retrain:      # fail fast on a typo, before anything is loaded
         from src.etl.champions import parse_champions, validate
         validate(parse_champions(list(champions)))
 
     res = ETLResult(batch_tag=batch_tag or suffix or "?")
     clock = _Clock(res, budget_seconds)
+
+    # Work that does not depend on the data runs in the background while the main thread fetches/transforms/loads:
+    # the champion lookup (registry round trips, MLflow import) and the RDS connection setup.
+    bg = ThreadPoolExecutor(max_workers=2, thread_name_prefix="etl-bg")
+    champ_future = None if (skip_retrain or dry_run) else bg.submit(_resolve, champions)
+    engine_future = None
+    if engine is None and not dry_run:
+        engine_future = bg.submit(_connect_engine)
 
     def finish(status):
         res.status = status
@@ -205,7 +234,7 @@ def run_etl(customers_url=None, orders_url=None, labels_url=None, *, suffix=None
                 log.info("dry-run: RDS and MLflow not touched")
                 return finish("dry-run")
 
-            engine = engine or _engine()
+            engine = engine or clock.run("connect", engine_future.result)
             seen = clock.run("guard", tag_is_loaded, engine, tag)
             if seen and not force:
                 raise ETLStageError("guard", RuntimeError(
@@ -221,14 +250,14 @@ def run_etl(customers_url=None, orders_url=None, labels_url=None, *, suffix=None
             if dry_run:
                 raise ValueError("--dry-run cannot be combined with --only-retrain")
             res.batch_tag = batch_tag
-            engine = engine or _engine()
+            log.info("--only-retrain: skipping fetch/transform/load; retraining on ALL data in RDS as '%s'", batch_tag)
+            engine = engine or clock.run("connect", engine_future.result)
 
         if skip_retrain:
             log.info("--skip-retrain: champions not retrained")
             return finish("success")
 
-        from src.etl.champions import resolve_champions
-        sel = clock.run("champions", resolve_champions, champions)
+        sel = clock.run("champions", champ_future.result)       # normally already finished in the background
         res.champions, res.champion_source = [c.label for c in sel.champions], sel.source
         if sel.reason:
             res.warnings.append(sel.reason)
@@ -240,6 +269,13 @@ def run_etl(customers_url=None, orders_url=None, labels_url=None, *, suffix=None
         log.error("%s  (after %.1fs)", exc, res.total_seconds)
         exc.result = res
         raise
+    finally:
+        bg.shutdown(wait=False, cancel_futures=True)
+
+
+def _resolve(champions):
+    from src.etl.champions import resolve_champions
+    return resolve_champions(champions)
 
 
 def _engine():
@@ -258,7 +294,9 @@ def main() -> None:
     p.add_argument("--champions", nargs="+", metavar="OWNER:VERSION", help="default: registry aliases, else pinned")
     p.add_argument("--force", action="store_true", help="allow a batch_tag that is already loaded")
     p.add_argument("--skip-retrain", action="store_true")
-    p.add_argument("--only-retrain", action="store_true", help="skip fetch/transform/load; needs --batch-tag")
+    p.add_argument("--only-retrain", "--from-rds", dest="only_retrain", action="store_true",
+                   help="skip fetch/transform/load: read ALL data already in RDS and retrain the champions "
+                        "(--batch-tag optional; default retrain_<date>_<time>)")
     p.add_argument("--dry-run", action="store_true", help="fetch + transform + validate only")
     p.add_argument("--budget", type=int, default=BUDGET_SECONDS)
     p.add_argument("--strict-budget", action="store_true", help="exit non-zero when over the budget")
