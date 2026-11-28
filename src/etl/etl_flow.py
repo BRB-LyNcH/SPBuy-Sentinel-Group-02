@@ -35,7 +35,19 @@ Other parameters: batch_tag, force, skip_retrain, retrain_only, champions (["jos
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import logging
+import os
+
+# Show the pipeline's own log lines (retrain, champions, models) in the Prefect run log. Must be set BEFORE prefect
+# is imported. Logs from threads without a flow-run context are ignored instead of warning on every line.
+os.environ.setdefault("PREFECT_LOGGING_EXTRA_LOGGERS", "pbi20_retrain,etl,src")
+os.environ.setdefault("PREFECT_LOGGING_TO_API_WHEN_MISSING_FLOW", "ignore")
+
+# Hang finder: `set ETL_DEBUG_HANG=60` before running, and every 60 s Python prints what EVERY thread is doing
+# (the stuck line shows where it is waiting). Off by default.
+if os.getenv("ETL_DEBUG_HANG", "").isdigit():
+    faulthandler.dump_traceback_later(int(os.environ["ETL_DEBUG_HANG"]), repeat=True)
 
 from prefect import flow, get_run_logger, task
 from prefect.artifacts import create_markdown_artifact
@@ -81,7 +93,13 @@ def t_champions(override):
 
 @task(name="retrain-champions", cache_policy=NO_CACHE, retries=1, retry_delay_seconds=10)
 def t_retrain(tag, champions, engine):
-    return P.retrain(tag, champions, engine)
+    # TEMPORARY hang finder: if this task is still running after ETL_RETRAIN_DUMP_AFTER seconds (default 100), print
+    # what every thread is doing, once. A healthy retrain also prints one dump, while training: that is expected.
+    faulthandler.dump_traceback_later(int(os.getenv("ETL_RETRAIN_DUMP_AFTER", "100")), repeat=False)
+    try:
+        return P.retrain(tag, champions, engine)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 @flow(name=FLOW_NAME, log_prints=True)
@@ -141,6 +159,8 @@ def etl_flow(customers_url: str | None = None, orders_url: str | None = None, la
     if not skip_retrain:
         t = time.time()
         sel = timed("champions", champ_future.result(), t)       # normally already done
+        log.info("[retrain] starting: read all RDS rows (~50 s), then train %s in parallel (~110 s)",
+                 [x.label for x in sel.champions])
         t = time.time()
         timed("retrain", t_retrain(tag, sel.champions, engine), t)
         retrained = True

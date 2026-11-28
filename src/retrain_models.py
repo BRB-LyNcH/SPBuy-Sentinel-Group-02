@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import contextvars
 import importlib
 import inspect
 import logging
@@ -233,7 +234,10 @@ def retrain_all_models(
     if parallel:
         logger.info("Training %d champion(s) in parallel", len(jobs))
         with cf.ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="train") as pool:
-            outcomes = [f.result() for f in [pool.submit(run_job, m, v) for m, v in jobs]]
+            # each thread runs inside a copy of the caller's context, so Prefect (if running us) still captures
+            # the logs and prints these threads produce
+            futs = [pool.submit(contextvars.copy_context().run, run_job, m, v) for m, v in jobs]
+            outcomes = [f.result() for f in futs]
     else:
         outcomes = [run_job(m, v) for m, v in jobs]
     for ok, entry in outcomes:
