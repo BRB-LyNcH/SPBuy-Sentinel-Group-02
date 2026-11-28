@@ -1,0 +1,66 @@
+﻿+-- data
+|   +-- processed
+|   |   +-- customers_clean.csv
+|   |   +-- jayden_knn_gridsearch.csv
+|   |   +-- jayden_svc_gridsearch.csv
+|   |   +-- labels_clean.csv
+|   |   +-- orders_clean.csv
+|   +-- raw
+|   |   +-- customers_base.csv
+|   |   +-- labels_base.csv
+|   |   +-- orders_base.csv
++-- deploy_mlflow_aws
+|   +-- .platform
+|   |   +-- nginx
+|   |   |   +-- conf.d
+|   |   |   |   +-- proxy.conf
+|   +-- Dockerfile
+|   +-- mlflow-eb.zip
++-- notebooks
+|   +-- 01_eda_data_cleaning.ipynb
+|   +-- 02_datasplitting.ipynb
+|   +-- 02_jayden_svc_knn.ipynb
+|   +-- 03_models_joshua.ipynb
+|   +-- 03_models_zin.ipynb
++-- reports
+|   +-- jayden
+|   |   +-- jayden_fraud_report.html
+|   |   +-- jayden_q1_spend_profile.png
+|   |   +-- jayden_q2_money_flow.png
+|   |   +-- jayden_q3_same_day_velocity.png
+|   |   +-- run_history.json
+|   +-- joshua
+|   |   +-- q1_channel_risk_matrix.png
+|   |   +-- q2_tenure_verification_risk.png
+|   |   +-- q3_linked_rings_top_customers.png
+|   |   +-- trust_safety_report.html
++-- src
+|   +-- analytics
+|   |   +-- __init__.py
+|   |   +-- jayden_analytics.py
+|   |   +-- jayden_flow.py
+|   |   +-- joshua_analytics.py
+|   |   +-- zin_analytics.py
+|   |   +-- zin_flow.py
+|   +-- db
+|   |   +-- __init__.py
+|   |   +-- load_rds.py
+|   |   +-- schema.sql
+|   |   +-- verify.sql
+|   +-- etl
+|   |   +-- __init__.py
+|   |   +-- run_analytics.py
+|   |   +-- transform (new).py
+|   +-- models
+|   |   +-- __init__.py
+|   |   +-- jayden_models.py
+|   |   +-- joshua_models.py
+|   |   +-- zin_models.py
+|   +-- cleaning.py
+|   +-- evaluation.py
+|   +-- features.py
+|   +-- retrain_models.py
++-- .env
++-- .gitignore
++-- README.md
++-- requirements.txt

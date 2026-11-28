@@ -6,14 +6,26 @@ Invokes all team model training modules in `src/models/` (`joshua_models`, `zin_
 logs experiments with consistent `batch_tag` traceability to the team MLflow server,
 reports any module failures clearly, and verifies logged artifacts and metrics.
 
-Usage:
-    # 1. Called from the main ETL pipeline (with an already-built combined table):
-    from src.retrain_models import retrain_all_models
-    summary = retrain_all_models(batch_tag="etl_01", combined_table=full_table)
+Which models are retrained
+    By default ONLY the two champion models: the MLflow registry aliases "champion" and "challenger"
+    (falling back to the pinned pair when MLflow/registry is not usable) - see src/etl/champions.py.
+    Each is trained with versions=[its version]; no other team module runs. After training, every champion must
+    have a run tagged with this batch_tag, owner and version in MLflow, or the retrain fails.
 
-    # 2. Standalone CLI execution (loads combined tables directly from AWS RDS):
-    python -m src.retrain_models --batch-tag etl_01
-    python -m src.retrain_models --batch-tag etl_01 --all-versions
+MLflow run naming (done by each module's train_and_log, not here)
+    run name  {owner}_{version}_{batch_tag}      e.g. joshua_v2_hgb_etl_02
+    tags      owner, version, batch_tag, pbi, diagnosis      params, metrics, and the model at artifact path "model"
+    Experiment "spbuy-fraud-detection" (MLFLOW_EXPERIMENT). Registry aliases are never moved by retraining.
+
+Usage:
+    # 1. Called from the main ETL pipeline:
+    from src.retrain_models import retrain_all_models
+    summary = retrain_all_models(batch_tag="etl_01", champions=selection.champions)
+
+    # 2. Standalone CLI (loads combined tables directly from AWS RDS):
+    python -m src.retrain_models --batch-tag etl_01                                  # champions from the registry
+    python -m src.retrain_models --batch-tag etl_01 --champions joshua:v2_hgb joshua:v3_hgb_tuned
+    python -m src.retrain_models --batch-tag etl_01 --all-versions                   # legacy: every module, every version
 """
 
 from __future__ import annotations
@@ -36,11 +48,7 @@ import src.models as models_pkg
 from src.db.load_rds import get_engine
 from src.features import build_model_table
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-)
-logger = logging.getLogger("pbi20_retrain")
+logger = logging.getLogger("pbi20_retrain")   # logging is configured in main() / by the caller (Prefect, ETL CLI)
 
 DEFAULT_EXPERIMENT = "spbuy-fraud-detection"
 
@@ -65,10 +73,10 @@ def configure_environment() -> str:
     return clean_uri
 
 
-def load_combined_data_from_rds() -> pd.DataFrame:
-    """Load combined historical (_base) and newly ingested (_XXX) tables from RDS."""
+def load_combined_data_from_rds(engine=None) -> pd.DataFrame:
+    """Load combined historical (_base) and newly ingested (_XXX) tables from RDS (reuse `engine` if given)."""
     t0 = time.time()
-    engine = get_engine()
+    engine = engine or get_engine()
     customers = pd.read_sql("SELECT * FROM customers", con=engine)
     orders = pd.read_sql("SELECT * FROM orders", con=engine)
     labels = pd.read_sql("SELECT * FROM labels", con=engine)
@@ -100,10 +108,21 @@ def discover_team_model_modules() -> list[str]:
     return sorted(modules)
 
 
+def _champion_plan(champions) -> dict[str, list[str]]:
+    """[(owner, version) | Champion ...] -> {module path: [versions]} in a stable order."""
+    plan: dict[str, list[str]] = {}
+    for c in champions:
+        owner, version = (c.owner, c.version) if hasattr(c, "owner") else tuple(c)
+        plan.setdefault(f"{models_pkg.__name__}.{owner}_models", []).append(version)
+    return plan
+
+
 def retrain_all_models(
     batch_tag: str,
     combined_table: pd.DataFrame | None = None,
     use_best_version_only: bool = True,
+    champions=None,
+    engine=None,
 ) -> dict:
     """Retrain all team models on combined old + new data and verify MLflow experiment logs.
 
@@ -111,18 +130,21 @@ def retrain_all_models(
         batch_tag: Identifier for the incoming data batch (e.g., 'etl_01') used to name/tag runs.
         combined_table: Optional pre-built DataFrame from `build_model_table()`. If omitted,
             tables are read directly from AWS RDS.
-        use_best_version_only: When True, restricts modules that define `BEST_VERSION` and
-            accept `versions` (such as `joshua_models`) to `[BEST_VERSION]` to stay within
-            the 3-minute ETL budget.
+        use_best_version_only: Legacy mode (only when `champions` is None). When True, restricts modules
+            that define `BEST_VERSION` and accept `versions` to `[BEST_VERSION]`.
+        champions: the models to retrain, as Champion objects (src.etl.champions) or (owner, version) pairs.
+            When given, ONLY these run and each must appear in MLflow afterwards.
+        engine: optional SQLAlchemy engine to reuse for reading RDS.
     """
     overall_start = time.time()
     tracking_uri = configure_environment()
     logger.info("Starting PBI-20 retraining | batch_tag='%s' | MLflow='%s'", batch_tag, tracking_uri)
 
     if combined_table is None:
-        combined_table = load_combined_data_from_rds()
+        combined_table = load_combined_data_from_rds(engine)
 
-    module_paths = discover_team_model_modules()
+    plan = _champion_plan(champions) if champions else None
+    module_paths = sorted(plan) if plan else discover_team_model_modules()
     if not module_paths:
         raise RuntimeError("No team model modules (*_models.py) found under src/models/.")
 
@@ -131,6 +153,7 @@ def retrain_all_models(
     summary = {
         "batch_tag": batch_tag,
         "total_rows": len(combined_table),
+        "champions": [f"{m.rsplit('.', 1)[-1].replace('_models', '')}:{v}" for m, vs in (plan or {}).items() for v in vs],
         "succeeded": [],
         "failed": [],
     }
@@ -146,7 +169,12 @@ def retrain_all_models(
             sig = inspect.signature(mod.train_and_log)
             best_version = getattr(mod, "BEST_VERSION", None)
 
-            if use_best_version_only and "versions" in sig.parameters and best_version is not None:
+            if plan:
+                if "versions" not in sig.parameters:
+                    raise TypeError(f"{mod_path}.train_and_log has no 'versions' parameter, cannot train just the champion")
+                logger.info("    Training champion version(s) %s for %s", plan[mod_path], mod_path)
+                metrics_by_ver = mod.train_and_log(combined_table, batch_tag=batch_tag, versions=plan[mod_path])
+            elif use_best_version_only and "versions" in sig.parameters and best_version is not None:
                 logger.info("    Training BEST_VERSION=['%s'] for %s", best_version, mod_path)
                 metrics_by_ver = mod.train_and_log(
                     combined_table,
@@ -197,7 +225,8 @@ def retrain_all_models(
             })
 
     if summary["succeeded"]:
-        verified_runs = verify_mlflow_logging(batch_tag=batch_tag)
+        expected = [tuple(x.split(":", 1)) for x in summary["champions"]] if plan else None
+        verified_runs = verify_mlflow_logging(batch_tag=batch_tag, expected=expected)
         summary["verified_run_count"] = len(verified_runs)
 
     total_elapsed = time.time() - overall_start
@@ -221,8 +250,12 @@ def retrain_all_models(
     return summary
 
 
-def verify_mlflow_logging(batch_tag: str) -> pd.DataFrame:
-    """Verify runs for `batch_tag` exist in MLflow with metrics and model artifacts."""
+def verify_mlflow_logging(batch_tag: str, expected: list[tuple[str, str]] | None = None) -> pd.DataFrame:
+    """Verify runs for `batch_tag` exist in MLflow with metrics and model artifacts.
+
+    expected: [(owner, version), ...] that must each have a run with this batch_tag. This also catches a version
+    name that a module silently skipped (zero models trained but no exception).
+    """
     client = MlflowClient()
     exp_name = os.getenv("MLFLOW_EXPERIMENT", DEFAULT_EXPERIMENT)
     exp = client.get_experiment_by_name(exp_name)
@@ -239,6 +272,14 @@ def verify_mlflow_logging(batch_tag: str) -> pd.DataFrame:
         raise RuntimeError(
             f"MLflow verification failed: 0 runs found matching tags.batch_tag = '{batch_tag}'."
         )
+
+    if expected:
+        if "tags.owner" not in runs.columns or "tags.version" not in runs.columns:
+            raise RuntimeError("MLflow verification failed: runs for this batch_tag have no owner/version tags.")
+        have = set(zip(runs["tags.owner"].astype(str), runs["tags.version"].astype(str)))
+        absent = [f"{o}:{v}" for o, v in expected if (o, v) not in have]
+        if absent:
+            raise RuntimeError(f"MLflow verification failed: no run for {absent} with tags.batch_tag = '{batch_tag}'.")
 
     missing_artifacts = runs[runs["artifact_uri"].isna() | (runs["artifact_uri"] == "")]
     if not missing_artifacts.empty:
@@ -281,13 +322,27 @@ def main() -> None:
     parser.add_argument(
         "--all-versions",
         action="store_true",
-        help="Train all versions across every module instead of restricting to BEST_VERSION.",
+        help="Legacy: train all versions across every module (no champions).",
+    )
+    parser.add_argument(
+        "--champions",
+        nargs="+",
+        metavar="OWNER:VERSION",
+        default=None,
+        help="Models to retrain, e.g. joshua:v2_hgb joshua:v3_hgb_tuned (default: MLflow registry aliases, else pinned).",
     )
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s - %(message)s")
 
+    champions = None
+    if not args.all_versions:
+        from src.etl.champions import resolve_champions
+
+        champions = resolve_champions(args.champions).champions
     retrain_all_models(
         batch_tag=args.batch_tag,
         use_best_version_only=not args.all_versions,
+        champions=champions,
     )
 
 
