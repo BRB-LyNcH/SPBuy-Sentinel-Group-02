@@ -14,7 +14,7 @@ charts and a report:
                                    escalate fraud rate, and who are the top 15 repeat-fraud accounts?
 
 Outputs (default reports/joshua/):
-three PNG charts + ONE HTML report (trust_safety_report.html).
+three PNG charts + ONE self-contained HTML report (trust_safety_report.html) with embedded charts.
 
 Run from the repo root (no other analytics file is needed):
     python -m src.analytics.joshua_analytics               # run + open the report in the browser
@@ -33,7 +33,9 @@ src.db.load_rds.get_engine().
 from __future__ import annotations
 
 import argparse
+import base64
 import functools
+import html
 import logging
 import time
 import webbrowser
@@ -52,13 +54,16 @@ log = logging.getLogger(__name__)
 REPORT_DIR = Path("reports/joshua")
 REPORT_NAME = "trust_safety_report.html"
 
+MIN_CHANNEL_ORDERS = 500   # minimum channel volume when highlighting highest fraud rate
+MIN_GROUP_ORDERS = 300     # minimum cohort volume when highlighting riskiest tenure/verification group
+
 
 class AnalyticsError(RuntimeError):
     """A query or the data scope check failed; the message says which and what to try."""
 
 
 # ---------------------------------------------------------------------------------------------
-# Database access (self-contained: no shared analytics utility file, matching Jayden's pattern)
+# Database access (self-contained: no shared analytics utility file)
 # ---------------------------------------------------------------------------------------------
 @functools.lru_cache(maxsize=1)
 def _default_engine():
@@ -168,8 +173,7 @@ def query_1_channel_risk_matrix(
             SUM(l.is_fraud) AS fraud_orders,
             ROUND(100.0 * AVG(l.is_fraud), 2) AS fraud_rate_pct,
             ROUND(AVG(CASE WHEN l.is_fraud = 1 THEN o.order_value END), 2) AS avg_fraud_order_sgd,
-            ROUND(SUM(CASE WHEN l.is_fraud = 1 THEN o.order_value ELSE 0 END), 2) AS total_fraud_gmv_sgd,
-            ROUND(SUM(CASE WHEN l.is_fraud = 1 THEN COALESCE(o.refund_value, 0) ELSE 0 END), 2) AS total_fraud_refund_sgd
+            ROUND(SUM(CASE WHEN l.is_fraud = 1 THEN o.order_value ELSE 0 END), 2) AS total_fraud_gmv_sgd
         FROM orders o
         INNER JOIN labels l
             ON o.country_code = l.country_code
@@ -183,7 +187,7 @@ def query_1_channel_risk_matrix(
     return _num(
         df,
         ints=("total_orders", "fraud_orders"),
-        floats=("fraud_rate_pct", "avg_fraud_order_sgd", "total_fraud_gmv_sgd", "total_fraud_refund_sgd"),
+        floats=("fraud_rate_pct", "avg_fraud_order_sgd", "total_fraud_gmv_sgd"),
     )
 
 
@@ -332,6 +336,70 @@ def query_3_linked_rings_and_top_customers(
 
 
 # ---------------------------------------------------------------------------------------------
+# Key Findings (shared by HTML report, CLI, and Prefect artifacts)
+# ---------------------------------------------------------------------------------------------
+def summarise_findings(
+    q1_df: pd.DataFrame,
+    q2_df: pd.DataFrame,
+    ring_df: pd.DataFrame,
+    top_cust_df: pd.DataFrame,
+) -> dict[str, list[str]]:
+    """Plain-language findings per question, generated dynamically from current RDS tables."""
+    out: dict[str, list[str]] = {"q1": [], "q2": [], "q3": []}
+
+    if not q1_df.empty:
+        top = q1_df.sort_values("total_fraud_gmv_sgd", ascending=False).iloc[0]
+        out["q1"].append(
+            f"Largest fraud exposure: {top['payment_method']} / {top['collect_type']} - "
+            f"SGD {top['total_fraud_gmv_sgd']:,.0f} across {int(top['fraud_orders']):,} fraud orders "
+            f"({top['fraud_rate_pct']:.1f}% fraud rate)."
+        )
+        vol_q1 = q1_df[q1_df["total_orders"] >= MIN_CHANNEL_ORDERS]
+        pool = vol_q1 if not vol_q1.empty else q1_df
+        min_n = MIN_CHANNEL_ORDERS if not vol_q1.empty else 20
+        riskiest = pool.sort_values("fraud_rate_pct", ascending=False).iloc[0]
+        out["q1"].append(
+            f"Highest fraud rate (at least {min_n:,} orders): {riskiest['payment_method']} / "
+            f"{riskiest['collect_type']} at {riskiest['fraud_rate_pct']:.1f}% "
+            f"({int(riskiest['fraud_orders']):,} of {int(riskiest['total_orders']):,} orders)."
+        )
+
+    big = q2_df[q2_df["total_orders"] >= MIN_GROUP_ORDERS] if not q2_df.empty else q2_df
+    if not big.empty:
+        top = big.sort_values("fraud_rate_pct", ascending=False).iloc[0]
+        out["q2"].append(
+            f"Riskiest account profile (at least {MIN_GROUP_ORDERS:,} orders): {top['tenure_cohort']} and "
+            f"{top['verification_status']} - {top['fraud_rate_pct']:.1f}% fraud over {int(top['total_orders']):,} orders."
+        )
+    if not q2_df.empty:
+        by_ver = q2_df.groupby("verification_status").apply(
+            lambda d: 100.0 * d["fraud_orders"].sum() / d["total_orders"].sum(), include_groups=False
+        )
+        if {"Verified", "Unverified"} <= set(by_ver.index):
+            out["q2"].append(
+                f"Mobile verification: {by_ver['Verified']:.1f}% fraud when verified vs "
+                f"{by_ver['Unverified']:.1f}% when not (verified accounts remain vulnerable when newly created)."
+            )
+
+    if not ring_df.empty:
+        non_empty = ring_df[ring_df["total_orders"] >= MIN_GROUP_ORDERS]
+        r_pool = non_empty if len(non_empty) >= 2 else ring_df
+        lo, hi = r_pool.iloc[0], r_pool.iloc[-1]
+        out["q3"].append(
+            f"Linked-account rings escalate fraud: {lo['linked_ring_tier']} {lo['fraud_rate_pct']:.1f}% "
+            f"vs {hi['linked_ring_tier']} {hi['fraud_rate_pct']:.1f}% "
+            f"({hi['fraud_rate_pct'] / max(lo['fraud_rate_pct'], 0.01):.1f}x)."
+        )
+    if not top_cust_df.empty:
+        c = top_cust_df.iloc[0]
+        out["q3"].append(
+            f"Worst customer by fraud value: {c['country_code']}-{str(c['customer_id'])[:8]} with "
+            f"{int(c['fraud_orders'])} fraud orders worth SGD {c['total_fraud_gmv_sgd']:,.0f}."
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
 # Charts & Report
 # ---------------------------------------------------------------------------------------------
 def generate_charts(
@@ -340,11 +408,10 @@ def generate_charts(
     ring_df: pd.DataFrame,
     top_cust_df: pd.DataFrame,
     output_dir: Path,
-) -> list[Path]:
+) -> dict[str, Path]:
     """Render and save 3 Seaborn/Matplotlib visual charts for Trust & Safety analysts."""
     output_dir.mkdir(parents=True, exist_ok=True)
     sns.set_theme(style="whitegrid", palette="deep")
-    saved: list[Path] = []
 
     # 1. Channel Risk Matrix (Heatmap + Top Fraud GMV Bars)
     fig, axes = plt.subplots(1, 2, figsize=(15, 5.5))
@@ -364,7 +431,6 @@ def generate_charts(
     p1 = output_dir / "q1_channel_risk_matrix.png"
     fig.savefig(p1, dpi=150)
     plt.close(fig)
-    saved.append(p1)
 
     # 2. Tenure Cohort x Mobile Verification
     fig, ax = plt.subplots(figsize=(11, 5.5))
@@ -378,7 +444,6 @@ def generate_charts(
     p2 = output_dir / "q2_tenure_verification_risk.png"
     fig.savefig(p2, dpi=150)
     plt.close(fig)
-    saved.append(p2)
 
     # 3. Linked Account Ring Escalation + Top Repeat Fraud Customers
     fig, axes = plt.subplots(1, 2, figsize=(15, 5.5))
@@ -398,9 +463,24 @@ def generate_charts(
     p3 = output_dir / "q3_linked_rings_top_customers.png"
     fig.savefig(p3, dpi=150)
     plt.close(fig)
-    saved.append(p3)
 
-    return saved
+    return {"q1": p1, "q2": p2, "q3": p3}
+
+
+def _img_tag(path: Path, alt: str) -> str:
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f'<img alt="{html.escape(alt)}" src="data:image/png;base64,{encoded}">'
+
+
+def _format_table(df: pd.DataFrame, ints: tuple[str, ...] = (), dec: dict[str, int] | None = None) -> str:
+    out = df.copy()
+    for c in ints:
+        if c in out.columns:
+            out[c] = out[c].map(lambda v: "" if pd.isna(v) else f"{int(v):,}")
+    for c, nd in (dec or {}).items():
+        if c in out.columns:
+            out[c] = out[c].map(lambda v, nd=nd: "" if pd.isna(v) else f"{v:,.{nd}f}")
+    return out.to_html(index=False, border=0, classes="tbl", na_rep="")
 
 
 def open_in_browser(path: str | Path) -> bool:
@@ -428,56 +508,83 @@ def run_joshua_analytics(
     eng = engine or _default_engine()
     out_path = Path(output_dir)
 
+    scope_df = quick_scope(engine=eng)
     batches_df = fetch_etl_batches(engine=eng)
     q1_df = query_1_channel_risk_matrix(batch_tag=batch_tag, engine=eng)
     q2_df = query_2_tenure_and_verification(batch_tag=batch_tag, engine=eng)
     ring_df, top_cust_df = query_3_linked_rings_and_top_customers(batch_tag=batch_tag, engine=eng)
 
-    chart_paths = generate_charts(q1_df, q2_df, ring_df, top_cust_df, out_path)
+    findings = summarise_findings(q1_df, q2_df, ring_df, top_cust_df)
+    charts = generate_charts(q1_df, q2_df, ring_df, top_cust_df, out_path)
+
+    total_matched_orders = int(q2_df["total_orders"].sum())
+    total_fraud_orders = int(q2_df["fraud_orders"].sum())
+    overall_fraud_pct = 100.0 * total_fraud_orders / max(total_matched_orders, 1)
+    batches_list = [batch_tag] if batch_tag else scope_df["batch_tag"].astype(str).tolist()
+    scope_label = f"Batch '{batch_tag}'" if batch_tag else f"ALL CUMULATIVE BATCHES ({', '.join(batches_list)})"
+
+    li = lambda items: "".join(f"<li>{html.escape(x)}</li>" for x in items) or "<li>Not enough data yet.</li>"
 
     html_path = out_path / REPORT_NAME
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    scope_label = batch_tag if batch_tag else "ALL CUMULATIVE BATCHES"
 
-    html = f"""<!DOCTYPE html>
-<html>
+    report_html = f"""<!DOCTYPE html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <title>SP-buy Trust &amp; Safety Analytics (Joshua)</title>
   <style>
-    body {{ font-family: Arial, sans-serif; margin: 24px; color: #222; }}
+    body {{ font-family: Segoe UI, Arial, sans-serif; margin: 28px auto; max-width: 1150px; padding: 0 16px; color: #191919; line-height: 1.5; }}
     h1, h2 {{ color: #1b365d; }}
-    table {{ border-collapse: collapse; width: 100%; margin-bottom: 24px; font-size: 13px; }}
-    th, td {{ border: 1px solid #ccc; padding: 6px 10px; text-align: left; }}
-    th {{ background-color: #f0f4f8; }}
-    img {{ max-width: 100%; border: 1px solid #ddd; margin-bottom: 28px; }}
+    h2 {{ margin-top: 36px; border-bottom: 2px solid #e3e8ef; padding-bottom: 4px; }}
+    h3 {{ margin-bottom: 6px; color: #1b365d; }}
+    .meta {{ color: #555; font-size: 14px; }}
+    .box {{ background: #f4f7fb; border-left: 4px solid #257de0; padding: 6px 20px; margin: 18px 0; }}
+    table.tbl {{ border-collapse: collapse; width: 100%; margin-bottom: 24px; font-size: 13px; }}
+    .tbl th, .tbl td {{ border: 1px solid #d5dbe3; padding: 5px 10px; text-align: right; }}
+    .tbl th {{ background-color: #eef2f7; }}
+    .tbl td:first-child, .tbl th:first-child,
+    .tbl td:nth-child(2), .tbl th:nth-child(2) {{ text-align: left; }}
+    img {{ max-width: 100%; border: 1px solid #ddd; margin: 8px 0 28px; }}
   </style>
 </head>
 <body>
-  <h1>SP-buy Trust &amp; Safety Business Analytics</h1>
-  <p><strong>Generated at:</strong> {generated_at} | <strong>Data Scope:</strong> {scope_label}</p>
+  <h1>SP-buy Trust &amp; Safety Business Analytics (Joshua)</h1>
+  <p class="meta">
+    <strong>Generated at:</strong> {generated_at} &middot;
+    <strong>Scope:</strong> {html.escape(scope_label)} &middot;
+    <strong>Analysed orders:</strong> {total_matched_orders:,} matched orders,
+    {total_fraud_orders:,} fraud ({overall_fraud_pct:.2f}%).
+  </p>
+
+  <div class="box">
+    <h3>Key findings</h3>
+    <p><b>Q1 Payment &amp; collection channel risk</b></p><ul>{li(findings['q1'])}</ul>
+    <p><b>Q2 Account tenure &amp; mobile verification</b></p><ul>{li(findings['q2'])}</ul>
+    <p><b>Q3 Linked-account rings &amp; repeat fraud</b></p><ul>{li(findings['q3'])}</ul>
+  </div>
 
   <h2>0. RDS ETL Batch Audit Trail</h2>
-  {batches_df.to_html(index=False)}
+  {_format_table(batches_df, ints=('id', 'customers_rows', 'orders_rows', 'labels_rows'))}
 
   <h2>1. Payment Method &amp; Collection Type Risk Matrix</h2>
-  {q1_df.to_html(index=False)}
-  <img src="q1_channel_risk_matrix.png" alt="Channel Risk Matrix">
+  {_format_table(q1_df, ints=('total_orders', 'fraud_orders'), dec={'fraud_rate_pct': 2, 'avg_fraud_order_sgd': 2, 'total_fraud_gmv_sgd': 2})}
+  {_img_tag(charts['q1'], 'Channel Risk Matrix')}
 
   <h2>2. Account Tenure &amp; Mobile Verification Vulnerability</h2>
-  {q2_df.to_html(index=False)}
-  <img src="q2_tenure_verification_risk.png" alt="Tenure and Verification Risk">
+  {_format_table(q2_df, ints=('total_orders', 'fraud_orders'), dec={'fraud_rate_pct': 2, 'avg_order_sgd': 2, 'fraud_gmv_sgd': 2})}
+  {_img_tag(charts['q2'], 'Tenure and Verification Risk')}
 
   <h2>3. Linked-Account Rings &amp; Top Repeat Fraud Customers</h2>
   <h3>3a. Fraud Escalation by Linked Account Tier</h3>
-  {ring_df.to_html(index=False)}
+  {_format_table(ring_df, ints=('unique_customers', 'total_orders', 'fraud_orders'), dec={'fraud_rate_pct': 2, 'fraud_gmv_sgd': 2})}
   <h3>3b. Top 15 High-Loss Fraud Customers</h3>
-  {top_cust_df.to_html(index=False)}
-  <img src="q3_linked_rings_top_customers.png" alt="Linked Rings and Top Customers">
+  {_format_table(top_cust_df, ints=('mobile_verified', 'num_associated_customers', 'num_refund_orders_last_50days', 'total_orders', 'fraud_orders'), dec={'fraud_rate_pct': 2, 'total_fraud_gmv_sgd': 2})}
+  {_img_tag(charts['q3'], 'Linked Rings and Top Customers')}
 </body>
 </html>
 """
-    html_path.write_text(html, encoding="utf-8")
+    html_path.write_text(report_html, encoding="utf-8")
     log.info("Joshua analytics completed. Report saved to %s", html_path.resolve())
 
     if open_browser:
@@ -489,8 +596,15 @@ def run_joshua_analytics(
         "q2_tenure": q2_df,
         "q3_rings": ring_df,
         "q3_top_customers": top_cust_df,
+        "findings": findings,
+        "scope": {
+            "labelled_orders": total_matched_orders,
+            "fraud_orders": total_fraud_orders,
+            "fraud_rate_pct": round(overall_fraud_pct, 2),
+            "batches": batches_list,
+        },
         "report_path": str(html_path.resolve()),
-        "charts": [str(p) for p in chart_paths],
+        "charts": {k: str(v) for k, v in charts.items()},
     }
 
 
@@ -511,6 +625,11 @@ def main() -> None:
     except AnalyticsError as exc:
         log.error("%s", exc)
         raise SystemExit(1) from exc
+
+    print("\n=== KEY FINDINGS ===")
+    for key in ("q1", "q2", "q3"):
+        for line in res["findings"][key]:
+            print("-", line)
 
     print("\n=== QUERY 1: CHANNEL RISK MATRIX (TOP 10) ===")
     print(res["q1_channel"].head(10).to_string(index=False))
