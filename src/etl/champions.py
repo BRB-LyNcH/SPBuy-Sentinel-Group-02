@@ -3,6 +3,7 @@ Which two models does the ETL retrain? (the champion and the challenger)
 
 Order of preference, checked at the start of every run:
 
+  0. "all" (CLI --all-models or --champions all): every version of every team model    -> source "all"
   1. an explicit list passed by the caller (CLI --champions owner:version ...)           -> source "cli"
   2. the MLflow model registry: aliases "champion" and "challenger" on the registered
      model (default "spbuy-fraud-detector"). Each alias -> a model version -> the run
@@ -103,9 +104,9 @@ def known_versions(owner: str) -> list[str]:
     return list(versions)
 
 
-def validate(champions: list[Champion], expected: int = 2) -> list[Champion]:
-    """Every champion must be retrainable, no duplicates, and exactly `expected` of them."""
-    if len(champions) != expected:
+def validate(champions: list[Champion], expected: int | None = 2) -> list[Champion]:
+    """Every champion must be retrainable, no duplicates, and exactly `expected` of them (None = any number)."""
+    if expected is not None and len(champions) != expected:
         raise ChampionError(f"expected {expected} champion models, got {len(champions)}: {[c.label for c in champions]}")
     if len({c.label for c in champions}) != len(champions):
         raise ChampionError(f"the same model is listed twice: {[c.label for c in champions]}")
@@ -114,6 +115,29 @@ def validate(champions: list[Champion], expected: int = 2) -> list[Champion]:
         if c.version not in versions:
             raise ChampionError(f"{c.owner}_models has no version '{c.version}' (it offers {versions})")
     return champions
+
+
+ALL_MODELS = "all"     # --champions all / --all-models: retrain every version of every team model
+
+
+def all_models() -> list[Champion]:
+    """Every version of every team model module (src/models/<owner>_models.py), e.g. 7 models for 3 members.
+
+    Used when the whole team's models must be retrained on old + new data, not only the champion pair.
+    """
+    import pkgutil
+    import src.models as models_pkg
+    owners = sorted(name[:-len("_models")] for _, name, is_pkg in pkgutil.iter_modules(models_pkg.__path__)
+                    if not is_pkg and name.endswith("_models"))
+    out = [Champion(owner, version, slot="all") for owner in owners for version in known_versions(owner)]
+    if not out:
+        raise ChampionError("no team model modules found under src/models/")
+    return out
+
+
+def wants_all(override) -> bool:
+    """True for --champions all / champions=["all"]."""
+    return bool(override) and len(override) == 1 and isinstance(override[0], str) and override[0].strip().lower() == ALL_MODELS
 
 
 def parse_champions(specs: list[str]) -> list[Champion]:
@@ -190,6 +214,10 @@ def resolve_champions(override: list[str] | list[Champion] | None = None, regist
                       client=None) -> ChampionSelection:
     """Pick the champions for this run (CLI override > registry aliases > pinned). Never raises for MLflow problems."""
     model = registered_model or os.getenv("MLFLOW_REGISTERED_MODEL", REGISTERED_MODEL)
+    if wants_all(override):
+        sel = ChampionSelection(validate(all_models(), expected=None), "all", registered_model=model)
+        log.info("retraining ALL team models (%d): %s", len(sel.champions), ", ".join(c.label for c in sel.champions))
+        return sel
     if override:
         champs = parse_champions(override) if isinstance(override[0], str) else list(override)
         sel = ChampionSelection(validate(champs), "cli", registered_model=model)
