@@ -93,13 +93,15 @@ def t_champions(override):
 
 @task(name="retrain-champions", cache_policy=NO_CACHE, retries=1, retry_delay_seconds=10)
 def t_retrain(tag, champions, engine):
-    # TEMPORARY hang finder: if this task is still running after ETL_RETRAIN_DUMP_AFTER seconds (default 100), print
-    # what every thread is doing, once. A healthy retrain also prints one dump, while training: that is expected.
-    faulthandler.dump_traceback_later(int(os.getenv("ETL_RETRAIN_DUMP_AFTER", "100")), repeat=False)
+    # Hang finder, OFF by default: `set ETL_RETRAIN_DUMP_AFTER=100` prints what every thread is doing once after 100 s.
+    dump_after = os.getenv("ETL_RETRAIN_DUMP_AFTER", "")
+    if dump_after.isdigit():
+        faulthandler.dump_traceback_later(int(dump_after), repeat=False)
     try:
         return P.retrain(tag, champions, engine)
     finally:
-        faulthandler.cancel_dump_traceback_later()
+        if dump_after.isdigit():
+            faulthandler.cancel_dump_traceback_later()
 
 
 @flow(name=FLOW_NAME, log_prints=True)
@@ -199,7 +201,7 @@ def main() -> None:
     p.add_argument("--suffix")
     p.add_argument("--force", action="store_true")
     p.add_argument("--skip-retrain", action="store_true")
-    p.add_argument("--retrain-only", "--from-rds", dest="retrain_only", action="store_true",
+    p.add_argument("--retrain-only", "--only-retrain", "--from-rds", dest="retrain_only", action="store_true",
                    help="skip the data input: read ALL data already in RDS and retrain the champions")
     p.add_argument("--champions", nargs="+", metavar="OWNER:VERSION")
     a = p.parse_args()
