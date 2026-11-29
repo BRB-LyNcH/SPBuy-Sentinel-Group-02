@@ -1,0 +1,17 @@
+|-- ./
+|   |-- data/
+|   |   |-- processed/
+|   |   |-- raw/
+|   |
+|   |-- deploy_mlflow_aws/
+|   |
+|   |-- notebooks/
+|   |-- reports/
+|   |   |-- jayden/
+|   |   |-- joshua/
+|   |
+|   |-- src/
+|   |   |-- analytics/
+|   |   |-- db/
+|   |   |-- etl/
+|   |   |-- models/
