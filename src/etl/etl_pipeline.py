@@ -41,6 +41,10 @@ Run from the repo root (needs .env with DB_* and MLFLOW_TRACKING_URI):
   python -m src.etl.etl_pipeline --only-retrain
   python -m src.etl.etl_pipeline --from-rds --batch-tag etl_02        # same, with your own tag (alias of --only-retrain)
 
+  # retrain EVERY team model (all versions of all src/models/*_models.py) instead of only the 2 champions
+  python -m src.etl.etl_pipeline --suffix etl_02 --all-models
+  python -m src.etl.etl_pipeline --only-retrain --all-models
+
   # skip retraining / pick the models by hand / fail if over 180 s
   python -m src.etl.etl_pipeline --suffix etl_02 --skip-retrain
   python -m src.etl.etl_pipeline --suffix etl_02 --champions joshua:v2_hgb joshua:v3_hgb_tuned
@@ -194,8 +198,11 @@ def run_etl(customers_url=None, orders_url=None, labels_url=None, *, suffix=None
     if only_retrain:
         batch_tag = batch_tag or default_retrain_tag()
     if champions and not skip_retrain:      # fail fast on a typo, before anything is loaded
-        from src.etl.champions import parse_champions, validate
-        validate(parse_champions(list(champions)))
+        from src.etl.champions import all_models, parse_champions, validate, wants_all
+        if wants_all(list(champions)):
+            validate(all_models(), expected=None)
+        else:
+            validate(parse_champions(list(champions)))
 
     res = ETLResult(batch_tag=batch_tag or suffix or "?")
     clock = _Clock(res, budget_seconds)
@@ -291,7 +298,9 @@ def main() -> None:
     p.add_argument("--batch-tag", help="default: derived from the URLs (or --suffix)")
     p.add_argument("--suffix", help="replay data/raw/*_<suffix>.csv instead of downloading")
     p.add_argument("--data-dir", default="data/raw")
-    p.add_argument("--champions", nargs="+", metavar="OWNER:VERSION", help="default: registry aliases, else pinned")
+    p.add_argument("--champions", nargs="+", metavar="OWNER:VERSION", help="default: registry aliases, else pinned; 'all' = every model")
+    p.add_argument("--all-models", action="store_true",
+                   help="retrain EVERY version of every team model (all src/models/*_models.py), not only the champion pair")
     p.add_argument("--force", action="store_true", help="allow a batch_tag that is already loaded")
     p.add_argument("--skip-retrain", action="store_true")
     p.add_argument("--only-retrain", "--from-rds", dest="only_retrain", action="store_true",
@@ -302,6 +311,10 @@ def main() -> None:
     p.add_argument("--strict-budget", action="store_true", help="exit non-zero when over the budget")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s - %(message)s")
+    if a.all_models:
+        if a.champions:
+            p.error("use either --all-models or --champions, not both")
+        a.champions = ["all"]
     try:
         r = run_etl(a.customers_url, a.orders_url, a.labels_url, suffix=a.suffix, data_dir=a.data_dir, batch_tag=a.batch_tag,
                     force=a.force, skip_retrain=a.skip_retrain, only_retrain=a.only_retrain, dry_run=a.dry_run,

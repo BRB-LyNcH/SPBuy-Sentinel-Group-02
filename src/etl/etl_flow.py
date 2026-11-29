@@ -30,7 +30,8 @@ Hands-off trigger: start a run of the deployment with the three URLs as paramete
   python -m src.etl.etl_flow --retrain-only
   prefect deployment run 'spbuy-etl/spbuy-etl' --param retrain_only=true
 
-Other parameters: batch_tag, force, skip_retrain, retrain_only, champions (["joshua:v2_hgb", "joshua:v3_hgb_tuned"]).
+Other parameters: batch_tag, force, skip_retrain, retrain_only, champions (["joshua:v2_hgb", "joshua:v3_hgb_tuned"],
+or ["all"] to retrain every version of every team model; CLI: --all-models).
 """
 from __future__ import annotations
 
@@ -204,7 +205,13 @@ def main() -> None:
     p.add_argument("--retrain-only", "--only-retrain", "--from-rds", dest="retrain_only", action="store_true",
                    help="skip the data input: read ALL data already in RDS and retrain the champions")
     p.add_argument("--champions", nargs="+", metavar="OWNER:VERSION")
+    p.add_argument("--all-models", action="store_true",
+                   help="retrain EVERY version of every team model, not only the champion pair")
     a = p.parse_args()
+    if a.all_models:
+        if a.champions:
+            p.error("use either --all-models or --champions, not both")
+        a.champions = ["all"]
     logging.basicConfig(level=logging.INFO)
     if a.serve:
         etl_flow.serve(name=DEPLOYMENT_NAME)
